@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+build/
+dist/
+.test-preview/
+*.spec
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env

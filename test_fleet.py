@@ -1,0 +1,346 @@
+import json
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import closing
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import fleet
+import providers
+
+
+class FleetTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.db = fleet.store(self.directory)
+        self.addCleanup(self.db.close)
+        self.api = providers.Demo("demo", self.directory)
+        self.items = self.api.inventory()
+        self.ids = [r["id"] for r in self.items[1:4]]
+
+    def plan(self, sql="SELECT count(*) AS orders FROM orders", ids=None, *extra):
+        args = fleet.parser().parse_args(["plan","sql","--batch","2",*extra])
+        args.id = ids or self.ids
+        args.sql_text = sql
+        return fleet.create(self.db,self.api,"demo",args,self.items)
+
+    def token(self, plan):
+        return fleet.phase(*fleet.load(self.db,plan,"demo"))[1]
+
+    def run_phase(self, plan, token=None):
+        fleet.run(self.db,self.api,"demo",self.directory,
+                  SimpleNamespace(plan=plan,approve=token or self.token(plan)),lambda msg: None)
+
+    def statuses(self, plan):
+        return [r["status"] for r in fleet.load(self.db,plan,"demo")[2]]
+
+    def test_1031_clientdbs_and_exact_empty_selection(self):
+        args = fleet.parser().parse_args(["plan","sql","--tag","Role=ClientDB"])
+        args.sql_text = "SELECT 1"
+        plan = fleet.create(self.db,self.api,"demo",args,self.items)
+        self.assertEqual(1031,len(self.statuses(plan)))
+        args.id = ["/demo/missing"]
+        with self.assertRaises(ValueError):
+            fleet.create(self.db,self.api,"demo",args,self.items)
+        args.id, args.tag = [], None
+        with self.assertRaises(ValueError):
+            fleet.create(self.db,self.api,"demo",args,self.items)
+
+    def test_canary_approval_and_combined_results(self):
+        plan = self.plan()
+        token = self.token(plan)
+        self.run_phase(plan)
+        self.assertEqual(["done","pending","pending"],self.statuses(plan))
+        with self.assertRaises(ValueError):
+            self.run_phase(plan,token)
+        self.run_phase(plan)
+        self.assertIsNone(self.token(plan))
+        path = self.directory / "data.jsonl"
+        fleet.export(self.db,SimpleNamespace(plan=plan,csv=False,out=path),"demo")
+        data = [json.loads(s) for s in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(self.ids,[r["resource_id"] for r in data])
+        self.assertTrue(all(r["results"][0]["rows"] == [[2]] for r in data))
+
+    def test_ddl_and_failure_stop(self):
+        plan = self.plan("CREATE TABLE applied(id INTEGER PRIMARY KEY)")
+        self.run_phase(plan)
+        for state in self.statuses(plan)[1:]:
+            self.assertEqual("pending",state)
+        bad = self.plan("SELECT missing_column FROM orders")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.run_phase(bad)
+        self.assertEqual(["unknown","pending","pending"],self.statuses(bad))
+        with self.assertRaisesRegex(ValueError,"照合"):
+            self.run_phase(plan)
+        fleet.resolve(self.db,self.directory,bad,1,"not-applied","確認済み")
+        self.assertIsNone(self.token(bad))
+        self.run_phase(plan)
+
+    def test_worker_crash_cannot_replay(self):
+        plan = self.plan()
+        with self.db:
+            self.db.execute("UPDATE tasks SET status='running' WHERE n=1 AND plan=?",(plan,))
+        self.assertIsNone(self.token(plan))
+        another = self.plan()
+        with self.assertRaisesRegex(ValueError,"照合"):
+            self.run_phase(another)
+
+    def test_preflight_blocks_high_missing_stale_and_changed(self):
+        plan = self.plan()
+        for values in ([],[dict(metric=k,time=providers.now().isoformat(),maximum=90) for k in providers.METRICS],
+                       [dict(metric=k,time=(providers.now()-timedelta(minutes=10)).isoformat(),maximum=10)
+                        for k in providers.METRICS]):
+            with patch.object(self.api,"metrics",return_value=values),self.assertRaises(ValueError):
+                self.run_phase(plan)
+            self.assertEqual("pending",self.statuses(plan)[0])
+        with patch.object(self.api,"get",return_value={**self.items[1],"uid":"recreated"}),self.assertRaises(ValueError):
+            self.run_phase(plan)
+
+    def test_pool_load_and_stop_during_preflight(self):
+        plan = self.plan()
+        actual_metrics = self.api.metrics
+        def metrics(rid, minutes):
+            if rid == self.api.pool:
+                with closing(sqlite3.connect(self.directory / "jobs.sqlite")) as other, other:
+                    other.execute("UPDATE plans SET stop=1 WHERE id=?",(plan,))
+            return actual_metrics(rid,minutes)
+        with patch.object(self.api,"metrics",metrics),self.assertRaisesRegex(ValueError,"停止"):
+            self.run_phase(plan)
+        self.assertTrue(all(r == "pending" for r in self.statuses(plan)))
+
+    def test_parallel_pool_isolation_global_limit_and_results(self):
+        # Two pools with the same short name on different servers, and two standalone DBs.
+        catalog = [dict(r) for r in self.items[1:14]]
+        for i, target in enumerate(catalog[1:]):
+            if i % 4 == 0:
+                target["pool"] = self.api.pool.upper() if i == 4 else self.api.pool
+            elif i % 4 == 1:
+                target["pool"] = self.api.pool.replace("/east/", "/west/")
+            else:
+                target["pool"] = ""
+        args = fleet.parser().parse_args(["plan","sql","--parallel","4","--batch","20","--tag","Role=ClientDB"])
+        args.sql_text = "SELECT 1"
+        plan = fleet.create(self.db,self.api,"demo",args,catalog)
+        active = set()
+        seen = []
+        peak = 0
+        gate = threading.Barrier(4,timeout=8)
+        lock = threading.Lock()
+        def execute(target, spec):
+            nonlocal peak
+            key = fleet.resource_group_key(target)
+            with lock:
+                self.assertNotIn(key,active)
+                active.add(key)
+                seen.append(target["id"])
+                peak = max(peak,len(active))
+                first_four = len(seen) <= 4
+            if first_four:
+                gate.wait()
+            with lock:
+                active.remove(key)
+            return [target["id"]]
+        with patch.object(self.api,"get",side_effect=lambda t:t):
+            self.run_phase(plan)
+            self.assertEqual(["done"]+["pending"]*12,self.statuses(plan))
+            with patch.object(self.api,"execute",execute):
+                self.run_phase(plan)
+        self.assertEqual(4,peak)
+        self.assertEqual(12,len(set(seen)))
+        for r in self.db.execute("SELECT target,result FROM tasks WHERE plan=? AND n>1",(plan,)):
+            self.assertEqual(json.loads(r["result"]),[json.loads(r["target"])["id"]])
+
+    def test_ten_pools_and_one_hundred_standalone_databases(self):
+        catalog = [dict(row) for row in self.items[1:122]]
+        for i, target in enumerate(catalog):
+            # After the canary, two targets in each of 10 pools and 100 standalone targets.
+            target["pool"] = f"{self.api.pool}-{i % 10}" if i <= 20 else ""
+        args = fleet.parser().parse_args(["plan", "sql", "--batch", "128", "--parallel", "128",
+                                          "--tag", "Role=ClientDB"])
+        args.sql_text = "SELECT count(*) FROM orders"
+        plan = fleet.create(self.db, self.api, "demo", args, catalog)
+        gate = threading.Barrier(110, timeout=30)
+        lock = threading.Lock()
+        started = 0
+        execute = self.api.execute
+
+        def synchronized_execute(target, spec):
+            nonlocal started
+            with lock:
+                started += 1
+                first_wave = started <= 110
+            if first_wave:
+                gate.wait()
+            return execute(target, spec)
+
+        with patch.object(self.api, "get", side_effect=lambda target: target):
+            self.run_phase(plan)
+            self.assertEqual(["done"] + ["pending"] * 120, self.statuses(plan))
+            with patch.object(self.api, "execute", synchronized_execute):
+                self.run_phase(plan)
+        active = set()
+        peak = 0
+        targets = {r["n"]: json.loads(r["target"]) for r in fleet.load(self.db, plan, "demo")[2]}
+        for n, event in self.db.execute("""SELECT n,event FROM events WHERE plan=?
+                AND event IN ('started','done') ORDER BY rowid""", (plan,)):
+            group = fleet.resource_group_key(targets[n])
+            if event == "started":
+                self.assertNotIn(group, active)
+                active.add(group)
+                peak = max(peak, len(active))
+            else:
+                active.remove(group)
+        self.assertEqual(110, peak)
+        self.assertFalse(active)
+        self.assertEqual(["done"] * 121, self.statuses(plan))
+        for (result,) in self.db.execute("SELECT result FROM tasks WHERE plan=?", (plan,)):
+            self.assertEqual([[2]], json.loads(result)[0]["rows"])
+
+    def test_parallel_failures_drain_but_do_not_start_waiting_targets(self):
+        ids = [r["id"] for r in self.items[3:25:3]]
+        plan = self.plan("SELECT 1",ids,"--batch","4","--parallel","2")
+        self.run_phase(plan)
+        gate = threading.Barrier(2,timeout=8)
+        def execute(target,spec):
+            gate.wait()
+            if target["id"] == ids[1]:
+                raise ConnectionError("切断")
+            with closing(sqlite3.connect(self.directory / "jobs.sqlite")) as reader:
+                deadline = time.monotonic()+5
+                while reader.execute("SELECT status FROM tasks WHERE plan=? AND n=2",(plan,)).fetchone()[0] != "unknown":
+                    if time.monotonic() >= deadline:
+                        self.fail("失敗を記録できませんでした")
+                    time.sleep(.01)
+            return [42]
+        with patch.object(self.api,"execute",execute), self.assertRaises(ConnectionError):
+            self.run_phase(plan)
+        self.assertEqual(["done","unknown","done"]+["pending"]*5,self.statuses(plan))
+        self.assertIsNone(self.token(plan))
+
+    def test_parallel_batch_retry_covers_exact_remaining_members(self):
+        plan = self.plan("SELECT 1",[r["id"] for r in self.items[1:8]],"--batch","4")
+        self.run_phase(plan)
+        original = self.token(plan)
+        with self.db:
+            self.db.execute("UPDATE tasks SET status='done' WHERE plan=? AND n=3",(plan,))
+        batch,token = fleet.phase(*fleet.load(self.db,plan,"demo"))
+        self.assertEqual([2,4,5],[r["n"] for r in batch])
+        self.assertNotEqual(original,token)
+        with self.assertRaises(ValueError):
+            self.run_phase(plan,original)
+
+    def test_preflight_failure_blocks_peer_waiting_to_claim(self):
+        ids = [r["id"] for r in self.items[3:22:3]]
+        plan = self.plan("SELECT 1",ids,"--batch","5","--parallel","2")
+        self.run_phase(plan)
+        gate = threading.Barrier(2,timeout=8)
+        def check(api,target,spec):
+            gate.wait()
+            if target["id"] == ids[1]:
+                raise ValueError("高負荷")
+            with closing(sqlite3.connect(self.directory / "jobs.sqlite")) as reader:
+                deadline = time.monotonic()+5
+                while not reader.execute("SELECT 1 FROM events WHERE plan=? AND event='preflight-blocked'",
+                                         (plan,)).fetchone():
+                    if time.monotonic() >= deadline:
+                        self.fail("負荷検査の保留を記録できませんでした")
+                    time.sleep(.01)
+        with patch("fleet.preflight",check),patch.object(self.api,"execute") as execute:
+            with self.assertRaisesRegex(ValueError,"高負荷"):
+                self.run_phase(plan)
+            execute.assert_not_called()
+        self.assertEqual(["done"]+["pending"]*6,self.statuses(plan))
+
+    def test_stop_drains_two_running_databases(self):
+        ids = [r["id"] for r in self.items[3:22:3]]
+        plan = self.plan("SELECT 1",ids,"--batch","5","--parallel","2")
+        self.run_phase(plan)
+        gate = threading.Barrier(2,timeout=8)
+        def execute(target,spec):
+            gate.wait()
+            if target["id"] == ids[1]:
+                with closing(sqlite3.connect(self.directory / "jobs.sqlite")) as other,other:
+                    other.execute("UPDATE plans SET stop=1 WHERE id=?",(plan,))
+            gate.wait()
+            return [{"affected":1}]
+        with patch.object(self.api,"execute",execute),self.assertRaisesRegex(ValueError,"停止"):
+            self.run_phase(plan)
+        self.assertEqual(["done"]*3+["pending"]*4,self.statuses(plan))
+
+    def test_old_plan_remains_serial(self):
+        plan = self.plan()
+        p,spec,rows = fleet.load(self.db,plan,"demo")
+        del spec["parallel"]
+        digest = fleet.signature("demo",spec,[json.loads(r["target"]) for r in rows])
+        with self.db:
+            self.db.execute("UPDATE plans SET spec=?,digest=? WHERE id=?",(fleet.encode(spec),digest,plan))
+        with patch("fleet.ThreadPoolExecutor",wraps=fleet.ThreadPoolExecutor) as executor:
+            self.run_phase(plan)
+            self.run_phase(plan)
+            self.assertTrue(all(call.kwargs["max_workers"] == 1 for call in executor.call_args_list))
+
+    def test_tamper_lock_and_expiry(self):
+        plan = self.plan()
+        with fleet.writer(self.directory),self.assertRaises(ValueError):
+            self.run_phase(plan)
+        with self.db:
+            self.db.execute("UPDATE plans SET spec=replace(spec,'SELECT','DELETE') WHERE id=?",(plan,))
+        with self.assertRaisesRegex(ValueError,"ハッシュ"):
+            self.run_phase(plan)
+        with self.db:
+            self.db.execute("UPDATE plans SET expires='2000' WHERE id=?",(plan,))
+        self.assertIsNone(self.token(plan))
+
+    def test_index_and_scale(self):
+        args = fleet.parser().parse_args(["plan","index","--id",self.ids[0],"--schema","dbo",
+                                          "--table","orders","--index","ix_orders_amount"])
+        self.run_phase(fleet.create(self.db,self.api,"demo",args,self.items))
+        args = fleet.parser().parse_args(["plan","scale","--id",self.api.pool,"--sku","GP_Gen5","--capacity","4"])
+        plan = fleet.create(self.db,self.api,"demo",args,self.items)
+        with patch.object(self.api,"members",return_value=[]),self.assertRaisesRegex(ValueError,"所属"):
+            self.run_phase(plan)
+        self.run_phase(plan)
+        self.assertEqual(4,self.api.get(self.items[0])["sku"]["capacity"])
+        args.id = [self.ids[0]]
+        with self.assertRaises(ValueError):
+            fleet.create(self.db,self.api,"demo",args,self.items)
+
+    def test_result_truncation_and_precondition(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            cursor = db.execute("WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<1200) SELECT x FROM n")
+            result = providers.results(cursor)[0]
+            self.assertEqual(1000,len(result["rows"]))
+            self.assertTrue(result["truncated"])
+            with self.assertRaises(ValueError):
+                providers.validate_check(db.execute("SELECT 1 UNION ALL SELECT 1"))
+
+    def test_arm_paging_and_untrusted_pagination(self):
+        api = object.__new__(providers.Azure)
+        pages = [{"value":[1],"nextLink":"https://management.azure.com/page2"},{"value":[2]}]
+        with patch.object(api,"request",side_effect=[Mock(json=lambda p=p:p) for p in pages]):
+            self.assertEqual([1,2],list(api.listing("/path")))
+        with self.assertRaises(ValueError):
+            api.request("https://untrusted.example/")
+
+    def test_arm_async_acceptance_is_not_completion(self):
+        api = object.__new__(providers.Azure)
+        target = self.items[0]
+        sku = {"name":"GP_Gen5","capacity":4}
+        accepted = Mock(status_code=202,headers={"Azure-AsyncOperation":"https://management.azure.com/ops/1"})
+        running = Mock(status_code=200,headers={},content=b"1",json=lambda:{"status":"InProgress"})
+        complete = Mock(status_code=200,headers={},content=b"1",json=lambda:{"status":"Succeeded"})
+        with patch.object(api,"request",side_effect=[accepted,running,complete]) as req, \
+             patch.object(api,"get",return_value={**target,"sku":sku}),patch("providers.time.sleep"):
+            self.assertEqual([{"sku":sku}],api.scale(target,{"sku":sku}))
+            self.assertEqual(3,req.call_count)
+
+
+if __name__ == "__main__":
+    unittest.main()

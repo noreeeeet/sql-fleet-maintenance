@@ -1,0 +1,75 @@
+# Azure SQL メンテナンス
+
+Windows x64 用のデスクトップアプリです。GitHub の Releases から `SqlFleet.exe` をダウンロードして起動します。ソースからビルドすると `dist\SqlFleet.exe` が生成されます。
+
+初期画面はローカルデモです。1,032 件の DB と 1 件のプールがあり、テナント DB は `t0001_aonagi_logistics`、`t0002_tsukishiro_foods` のような架空の企業名で表示します。1,031 件のテナント DB に `Role=ClientDB` タグがあります。旧名で保存したデモ計画の履歴は閲覧できます。続きの実行には現在の DB 名で計画を作成してください。
+
+## 最初の操作
+
+1. **リソース台帳**でタグ欄に `Role=ClientDB` を入力します。行を Ctrl または Shift で複数選択できます。「表示中を全選択」は現在の絞り込みに適用されます。タグ欄には実環境で使用しているキーと値を指定してください。
+2. **負荷グラフ**は 1 件を選んで開きます。プール所属 DB では上部のリストで DB とプールを切り替えられます。CPU、データ I/O、ログ I/O の区間最大値を表示します。
+3. **計画を作成**で先行実行する DB と操作を選択します。SQL は直接入力するか UTF-8 のファイルを開きます。SQL・DDL・インデックス再構築の各 DB について、任意の事前条件 SELECT が数値 1 を 1 行 1 列で返すことを確認できます。
+4. **計画を保存して確認**で SQL、全対象、順番、接続先を確認します。この時点では対象を変更しません。**次の範囲を承認**で先行 1 件を実行します。
+5. **集約結果**で先行 DB の値とアプリケーションの挙動を確認し、次のバッチを承認します。新規計画の初期値は 1 バッチ 20 件、最大 4 DB 同時です。「バッチ件数」と「最大同時 DB 数」はどちらも 1～128 件に設定できます。別々のプール・単体 DB を並行して処理し、同じプールは 1 件ずつ処理します。各 DB の結果は計画順に比較し、CSV と JSONL で保存できます。
+6. **後続を停止**を押すと新たな対象への着手を止め、すでに開始した対象は完了まで追跡します。いずれかの DB で負荷検査や実行が失敗した場合も同じ扱いです。停止済みの計画は実績と未実行分を突き合わせ、必要な対象で新しい計画を作成します。
+
+CLI では計画作成時に `--batch 20 --parallel 4` のように指定します。バッチ件数は 1 回に承認する上限、並列数は同時に処理する DB の上限です。並列数を含まない旧版の計画は従来どおり 1 件ずつ実行されます。リソース調整は 1 計画 1 リソースです。
+
+先行実行後の承認範囲に 10 プールそれぞれの対象 DB と単体 DB 100 件があれば、最大 110 件が独立して実行できます。バッチ件数が 20 件なら最大同時 DB 数を 110 にしても一度に動くのは 20 件までです。並列数が大きいほど、停止時に開始済みの対象も多くなり得ます。また、メトリックスの一斉取得は Azure 管理 API のスロットリングの対象です。[Azure Resource Manager の要求制限](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/request-limits-and-throttling)
+
+デモの SQL エンジンは SQLite です。`orders(id, amount)` と `ix_orders_amount` を利用できます。デモ用の SELECT、DDL と REINDEX は対象ごとのローカル DB に実行されます。負荷値とスケーリングは模擬データです。T-SQL、ロック、フェイルオーバー、Azure の遅延は検証用 Azure SQL Database で確認してください。
+
+## Azure への接続
+
+Azure Public Cloud に対応しています。**接続先を変更**でテナント ID とサブスクリプション ID を指定します。一度の接続では 1 サブスクリプション内のアクセス可能な論理サーバー、プール、ユーザー DB をページ送りして取得します。
+
+- **ブラウザーでサインイン**には自社テナントに登録したデスクトップ用のパブリッククライアントの ID を使用します。モバイル・デスクトップ用リダイレクト URI は `http://localhost:8400`、委任された API アクセスは Azure Service Management と Azure SQL Database の `user_impersonation` を構成してください。サインインと同意は組織の Entra ポリシーに従います。トークンはプロセス内に保持し、次回のためにテナント・サブスクリプション・クライアントの ID を保存します。[Microsoft の対話型認証の仕様](https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.interactivebrowsercredential?view=azure-python)
+- **Azure CLI の認証を使用**は、端末に Azure CLI がある場合に利用できます。`az login --tenant <tenant-id>` で対象アカウントにサインインします。
+- **台帳・監視**には対象リソースの読み取りと `Microsoft.Insights/metrics/read` が必要です。**リソース調整**には対象 DB またはプールの write 権限が必要です。Azure RBAC と各 DB 内の SQL 権限は個別に設定します。
+- **SQL 接続**には端末で利用できる x64 版 Microsoft ODBC Driver 18 for SQL Server、Azure SQL の Entra 認証設定、対象 DB のユーザーと SQL 権限が必要です。利用する操作ごとに SELECT、DDL、インデックス操作、診断 DMV の権限を割り当ててください。端末から SQL エンドポイントに接続できるネットワーク・DNS が必要です。TLS の証明書を検証します。[ODBC Driver の配布元](https://learn.microsoft.com/en-us/sql/connect/odbc/download-odbc-driver-for-sql-server) / [Entra アクセストークンと ODBC](https://learn.microsoft.com/en-us/sql/connect/odbc/using-azure-active-directory?view=sql-server-ver17)
+
+## 操作ごとの動作
+
+| 操作 | 実行内容と確認点 |
+| --- | --- |
+| SQL・DDL | 対象 DB ごとに接続を開き、事前条件と信頼できる T-SQL の 1 バッチを実行します。通常のトランザクション対応 SQL は DB 単位でコミットします。自己コミット、外部副作用、別トランザクションを開くストアドプロシージャはこの保護の外です。対象全体をまたぐロールバックはありません。参照運用は読み取り専用の DB 権限で行ってください。 |
+| インデックス | SQL エディターの「インデックス診断 SQL」で大きな行ストアインデックスのページ数と断片化を確認できます。「インデックス再構築」は指定した 1 インデックスに ONLINE、MAXDOP 1、低優先ロック待ち、自身を中止する設定を適用します。実行の要否は負荷・利用状況と合わせて判断してください。オンライン操作でもロックと追加領域が必要です。[Microsoft のインデックス保守指針](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/reorganize-and-rebuild-indexes) |
+| リソース調整 | 単体 DB またはプール 1 件について、現在の tier・family の範囲で SKU 名と容量を指定します。リージョン・SKU で利用可能な有効な組み合わせを選択してください。プール所属 DB はプールを選択して調整します。計画に所属全 DB を記録し、実行直前に所属の変化を確認します。Azure の受理後は操作を追跡し、SKU と稼働状態を照合します。価格や接続に影響する操作です。[DB 更新](https://learn.microsoft.com/en-us/rest/api/sql/databases/update?view=rest-sql-2023-08-01) / [プール更新](https://learn.microsoft.com/en-us/rest/api/sql/elastic-pools/update?view=rest-sql-2023-08-01) |
+| 負荷による停止 | SQL と再構築の直前に、DB と所属プールの直近 5 分以内の CPU・データ I/O・ログ I/O の最大値を検査します。いずれかの指標に新しい値がない場合、または上限以上の場合は対象に着手しません。既定上限は 80% です。計測には遅延があり、処理中の急変は実行前の検査対象外です。[Azure SQL のメトリックス](https://learn.microsoft.com/en-us/azure/azure-sql/database/monitoring-sql-database-azure-monitor-reference?view=azuresql) |
+
+### スキーマ差異を検知する例
+
+ClientDB に列を追加する場合は、先に各 DB で事前条件を確認できます。次の例は対象テーブルが存在し、列がまだ存在しない場合に通過します。対象に合わせて名前と条件を変更してください。
+
+```sql
+SELECT CASE WHEN OBJECT_ID(N'dbo.Orders', N'U') IS NOT NULL
+              AND COL_LENGTH(N'dbo.Orders', N'ExportedAt') IS NULL
+            THEN 1 ELSE 0 END;
+```
+
+## 中断と結果の扱い
+
+- 実行前に計画のハッシュ、期限、リソース ID、DB 固有 ID、タグ、所属、SKU と状態を照合します。先行またはバッチ単位で承認範囲を固定します。書き込み要求の自動再送は行いません。
+- SQL や Azure への要求送信後、失敗・タイムアウト・端末終了で結果を確定できない場合は、後続を保留します。「実行中・要確認」または「要照合」が残ったら Azure 側の状態、スキーマ、データを調べ、「対象と進捗」で該当行を選び「照合を記録」します。照合済みの計画は終了します。
+- 計画・実行意図・結果・監査履歴は `%LOCALAPPDATA%\SqlFleet` の SQLite に保存します。排他制御は同じ作業領域を使うプロセス間で有効です。複数端末や別の Windows ユーザーの同時操作は統制されません。監査には端末ユーザーを、ブラウザー認証時の承認には Entra ユーザー名も記録します。これは端末内の履歴であり、組織横断の改ざん防止監査には Azure 側の監査も使用してください。
+- SQL 本文、結果、エラー、エクスポートには顧客データが含まれる場合があります。端末のアクセス権・暗号化・保管期間を運用に合わせて管理してください。結果は 1 セット 1,000 行、1 DB 合計約 2 MB の行データまでを保存し、打ち切りを表示します。集約には COUNT、SUM 等を SQL 内で指定すると端末への転送を抑えられます。
+- CSV は対象リソース ID、状態、結果セット、行番号、列名配列、値配列、打ち切り有無、詳細を保存します。JSONL は 1 リソース 1 行です。既存ファイルは上書きしません。
+
+## ソースからの起動・検証
+
+Windows と Python 3.13 x64 で検証しています。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe desktop.py
+.\.venv\Scripts\python.exe -m unittest -v
+```
+
+実行ファイルを再ビルドする場合は、仮想環境に PyInstaller をインストールして次のコマンドを実行します。
+
+```powershell
+.\.venv\Scripts\python.exe -m PyInstaller --onefile --windowed --name SqlFleet --manifest SqlFleet.manifest --copy-metadata azure-identity --collect-data msal desktop.py
+```
+
+CLI は GUI と同じ計画・実行エンジンを使用します。`python fleet.py --help` でサブコマンドを確認できます。検証では `python fleet.py --state .\demo-state inventory --tag Role=ClientDB` のように作業領域を分けられます。
