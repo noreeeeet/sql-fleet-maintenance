@@ -2,12 +2,18 @@
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import sqlite3
 import struct
+import subprocess
+import sys
 import threading
 import time
+import uuid
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
@@ -92,21 +98,75 @@ def results(cursor):
     return sets
 
 
-class Azure:
-    def __init__(self, scope, directory, client_id=None):
-        from azure.identity import AzureCliCredential, InteractiveBrowserCredential
-        self.tenant, self.sub = scope.split("/")
-        self.account = ""
-        if client_id:
-            self.credential = InteractiveBrowserCredential(tenant_id=self.tenant, client_id=client_id,
-                                                           redirect_uri="http://localhost:8400")
-            self.account = self.credential.authenticate(scopes=[ARM + "/.default"]).username
-        else:
-            self.credential = AzureCliCredential(tenant_id=self.tenant, subscription=self.sub)
+def azure_id(value, label):
+    value = (value or "").strip()
+    if not value:
+        raise ValueError(f"{label} を入力してください")
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        raise ValueError(f"{label} の形式を確認してください。8-4-4-4-12 桁の英数字（0～9、a～f）です") from None
+
+
+@dataclass(frozen=True)
+class Subscription:
+    name: str
+    tenant: str
+    id: str
+    account: str
+
+    @property
+    def scope(self):
+        return f"{self.tenant}/{self.id}"
+
+
+def subscription_choices(records, tenant="", account=""):
+    choices = {}
+    for item in records:
+        if str(item.get("state", "")).lower() != "enabled":
+            continue
+        cloud = item.get("cloudName") or item.get("environmentName")
+        if cloud and cloud != "AzureCloud":
+            continue
+        sub = azure_id(item.get("subscriptionId") or item.get("id"), "取得したサブスクリプション ID")
+        directory = azure_id(tenant or item.get("tenantId"), "取得したテナント ID")
+        owner = account or (item.get("user") or {}).get("name", "")
+        choice = Subscription(item.get("displayName") or item.get("name") or sub, directory, sub, owner)
+        choices[(choice.scope, owner)] = choice
+    if not choices:
+        raise ValueError("Azure Public Cloud でアクセスできる有効なサブスクリプションがありません。ログインしたアカウントと権限を確認してください")
+    return sorted(choices.values(), key=lambda c: (c.name.casefold(), c.scope, c.account))
+
+
+def cli_subscriptions(login):
+    executable = shutil.which("az")
+    if not executable:
+        raise ValueError("Azure CLI が見つかりません。端末に Azure CLI をインストールしてアプリを開き直すか、登録済みアプリで接続してください")
+    # The desktop UI handles subscription selection; avoid terminal prompts in a windowed EXE.
+    command = ["login"] if login else ["account", "list", "--all"]
+    env = {**os.environ, "AZURE_CORE_LOGIN_EXPERIENCE_V2": "off", "PYTHONIOENCODING": "utf-8"}
+    try:
+        result = subprocess.run([executable, *command, "--only-show-errors", "-o", "json"],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=300 if login else 45,
+                                cwd=os.environ.get("SystemRoot") if sys.platform == "win32" else "/",
+                                env=env, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Azure CLI がタイムアウトしました。サインインをやり直してください") from None
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", "replace").strip()[-800:]
+        raise ValueError(f"Azure CLI の認証を確認してください。\n{detail}")
+    records = json.loads(result.stdout)
+    if not login and not records:
+        raise ValueError("Azure CLI のログイン情報がありません。「Azure にログイン」を選んでください")
+    return subscription_choices(records)
+
+
+class ArmClient:
+    def __init__(self, credential):
+        self.credential = credential
         self.transport = threading.local()
         self.token_lock = threading.Lock()
         self.tokens = {}
-        self.root = f"/subscriptions/{self.sub}/providers/Microsoft.Sql/servers"
 
     def access_token(self, scope):
         # Keep concurrent workers from launching duplicate browser/CLI authentication.
@@ -116,11 +176,6 @@ class Azure:
                 cached = self.credential.get_token(scope)
                 self.tokens[scope] = cached
             return cached.token
-
-    def check_sql_client(self):
-        import pyodbc
-        if "ODBC Driver 18 for SQL Server" not in pyodbc.drivers():
-            raise ValueError("この端末に Microsoft ODBC Driver 18 for SQL Server (x64) が必要です")
 
     def request(self, url, body=None):
         if url.startswith("/"):
@@ -145,12 +200,36 @@ class Azure:
                 raise RuntimeError(f"ARM HTTP {response.status_code} {response.text[:800]}")
             return response
 
-    def listing(self, path):
-        link = quote(path, safe="/") + SQL_API
+    def listing(self, path, api_version=SQL_API):
+        link = quote(path, safe="/") + api_version
         while link:
             page = self.request(link).json()
             yield from page["value"]
             link = page.get("nextLink")
+
+
+def browser_subscriptions(client_id, tenant_hint=""):
+    from azure.identity import InteractiveBrowserCredential
+    credential = InteractiveBrowserCredential(client_id=azure_id(client_id, "アプリのクライアント ID"),
+                                              tenant_id=azure_id(tenant_hint, "テナント ID") if tenant_hint else "organizations",
+                                              redirect_uri="http://localhost:8400")
+    record = credential.authenticate(scopes=[ARM + "/.default"])
+    records = ArmClient(credential).listing("/subscriptions", "?api-version=2022-12-01")
+    return subscription_choices(records, record.tenant_id, record.username), credential
+
+
+class Azure(ArmClient):
+    def __init__(self, scope, directory, *, credential=None, account=""):
+        from azure.identity import AzureCliCredential
+        self.tenant, self.sub = scope.split("/")
+        self.account = account
+        super().__init__(credential or AzureCliCredential(tenant_id=self.tenant, subscription=self.sub))
+        self.root = f"/subscriptions/{self.sub}/providers/Microsoft.Sql/servers"
+
+    def check_sql_client(self):
+        import pyodbc
+        if "ODBC Driver 18 for SQL Server" not in pyodbc.drivers():
+            raise ValueError("この端末に Microsoft ODBC Driver 18 for SQL Server (x64) が必要です")
 
     def inventory(self):
         items = []

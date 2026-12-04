@@ -17,7 +17,7 @@ from datetime import timedelta
 from pathlib import Path
 from threading import Event, Lock
 
-from providers import Azure, Demo, check_load, now, rebuild_sql
+from providers import Azure, Demo, azure_id, check_load, now, rebuild_sql
 
 DEFAULT_PARALLEL = 4
 MAX_PARALLEL = 128
@@ -68,7 +68,7 @@ def scope_for(args):
         return "demo"
     if not args.tenant or not args.subscription:
         raise ValueError("--azure には --tenant と --subscription が必要です")
-    return f"{uuid.UUID(args.tenant)}/{uuid.UUID(args.subscription)}"
+    return azure_id(args.tenant, "テナント ID") + "/" + azure_id(args.subscription, "サブスクリプション ID")
 
 
 def provider(scope, directory):

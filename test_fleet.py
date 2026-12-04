@@ -14,6 +14,45 @@ import fleet
 import providers
 
 
+class SignInTests(unittest.TestCase):
+    tenant = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    sub = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+    def test_cli_discovery_and_missing_session(self):
+        item = dict(name="Demo", tenantId=self.tenant, id=self.sub, state="Enabled",
+                    cloudName="AzureCloud", user={"name":"operator"})
+        output = [item, item, dict(item,state="Disabled"), dict(item,cloudName="AzureChinaCloud")]
+        with patch("providers.shutil.which",return_value="az"), patch("providers.subprocess.run") as run:
+            run.return_value = SimpleNamespace(returncode=0,stdout=json.dumps(output).encode())
+            choices = providers.cli_subscriptions(True)
+            self.assertEqual([providers.Subscription("Demo",self.tenant,self.sub,"operator")],choices)
+            self.assertEqual("login",run.call_args.args[0][1])
+            run.return_value.stdout = b"[]"
+            with self.assertRaisesRegex(ValueError,"ログイン情報がありません"):
+                providers.cli_subscriptions(False)
+        with patch("providers.shutil.which",return_value=None),self.assertRaisesRegex(ValueError,"インストール"):
+            providers.cli_subscriptions(True)
+
+    def test_browser_discovers_ids_and_reuses_selected_account(self):
+        item = dict(displayName="Accounting", subscriptionId=self.sub, state="Enabled")
+        with patch("azure.identity.InteractiveBrowserCredential") as browser, \
+             patch.object(providers.ArmClient,"listing",return_value=[item]) as listing:
+            credential = browser.return_value
+            credential.authenticate.return_value = SimpleNamespace(tenant_id=self.tenant,username="operator")
+            choices, authenticated = providers.browser_subscriptions(self.sub)
+            self.assertEqual("organizations",browser.call_args.kwargs["tenant_id"])
+            listing.assert_called_once_with("/subscriptions","?api-version=2022-12-01")
+            self.assertEqual(self.tenant+"/"+self.sub,choices[0].scope)
+            api = providers.Azure(choices[0].scope,None,credential=authenticated,account=choices[0].account)
+            self.assertIs(api.credential,credential)
+            self.assertEqual("operator",api.account)
+            credential.authenticate.assert_called_once()
+        with self.assertRaisesRegex(ValueError,"クライアント ID"):
+            providers.browser_subscriptions("")
+        with self.assertRaisesRegex(ValueError,"テナント ID"):
+            providers.browser_subscriptions(self.sub,"bad id")
+
+
 class FleetTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

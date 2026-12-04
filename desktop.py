@@ -6,7 +6,6 @@ import sys
 import tempfile
 import threading
 import tkinter as tk
-import uuid
 from collections import Counter
 from contextlib import closing
 from datetime import datetime
@@ -16,7 +15,7 @@ from tkinter.scrolledtext import ScrolledText
 from types import SimpleNamespace
 
 import fleet
-from providers import Azure, Demo, METRICS
+from providers import Azure, Demo, METRICS, browser_subscriptions, cli_subscriptions
 
 NAVY = "#172d48"
 TEAL = "#006e70"
@@ -272,40 +271,85 @@ class Console:
     def connect(self):
         if self.busy:
             raise ValueError("処理中は接続先を変更できません")
-        win, body = dialog(self.root, "接続先", "630x340")
-        values = []
+        win, body = dialog(self.root, "接続先", "800x460")
         self.db.execute("CREATE TABLE IF NOT EXISTS connection(tenant TEXT,subscription TEXT,client TEXT)")
-        saved = self.db.execute("SELECT tenant,subscription,client FROM connection LIMIT 1").fetchone() or ("","","")
-        for title, initial in zip(("テナント ID", "サブスクリプション ID",
-                                   "アプリのクライアント ID（ブラウザー認証）"),saved):
-            ttk.Label(body,text=title).pack(anchor="w")
-            v = tk.StringVar(value=initial)
-            ttk.Entry(body,textvariable=v).pack(fill="x", pady=(0,7))
-            values.append(v)
-        ttk.Label(body,text="登録済みアプリのリダイレクト URI は http://localhost:8400 を使用します。").pack(anchor="w")
-        actions = ttk.Frame(body)
-        actions.pack(side="bottom", fill="x")
-        def connect_azure(browser):
-            tenant, sub = [str(uuid.UUID(v.get().strip())) for v in values[:2]]
-            client = str(uuid.UUID(values[2].get().strip())) if browser else None
-            scope = tenant + "/" + sub
+        saved = self.db.execute("SELECT tenant,client FROM connection LIMIT 1").fetchone() or ("","")
+        client = tk.StringVar(value=saved[1] or "")
+        hint = tk.StringVar(value=(saved[0] or "") if saved[1] else "")
+
+        def connect_to(choice, credential, client_id):
+            scope = choice.scope
             def fetch():
-                api = Azure(scope, self.directory, client)
+                api = Azure(scope, self.directory, credential=credential, account=choice.account)
                 return scope, api, api.inventory()
             def connected(result):
+                if not win.winfo_exists():
+                    return
                 with self.db:
                     self.db.execute("DELETE FROM connection")
-                    self.db.execute("INSERT INTO connection VALUES (?,?,?)",(tenant,sub,client or ""))
+                    self.db.execute("INSERT INTO connection VALUES (?,?,?)",(choice.tenant,choice.id,client_id))
+                win.destroy()
                 self.install(*result)
-            win.destroy()
-            self.start("Entra ID で接続し、台帳を取得しています", fetch, connected)
+            self.start(f"{choice.name} の台帳を取得しています", fetch, connected)
+
+        def choose(choices, credential, client_id):
+            if not win.winfo_exists():
+                return
+            if len(choices) == 1:
+                connect_to(choices[0], credential, client_id)
+                return
+            for child in body.winfo_children():
+                child.destroy()
+            ttk.Label(body,text="接続するサブスクリプションを選択",font=(FONT,14,"bold")).pack(anchor="w",pady=8)
+            actions = ttk.Frame(body)
+            actions.pack(side="bottom",fill="x")
+            view = tree(body,["サブスクリプション名","アカウント","サブスクリプション ID","テナント ID"],
+                        [210,170,280,280])
+            for i, choice in enumerate(choices):
+                view.insert("","end",iid=str(i),values=(choice.name,choice.account,choice.id,choice.tenant))
+            def select():
+                if view.selection() and not self.busy:
+                    connect_to(choices[int(view.selection()[0])],credential,client_id)
+            accept = button(actions,"この接続先を開く",select,True)
+            accept.state(["disabled"])
+            view.bind("<<TreeviewSelect>>",lambda _: accept.state(["!disabled"] if view.selection() else ["disabled"]))
+            view.bind("<Double-1>",lambda _: select())
+            button(actions,"キャンセル",win.destroy)
+
+        def discover(method):
+            if self.busy:
+                return
+            client_id = client.get().strip() if method == "browser" else ""
+            tenant_hint = hint.get().strip()
+            def fetch():
+                if method == "browser":
+                    return browser_subscriptions(client_id, tenant_hint)
+                return cli_subscriptions(login=method == "login"), None
+            self.start("サインインと接続先の取得を待っています", fetch,
+                       lambda result: choose(*result, client_id))
+
         def demo():
+            if self.busy:
+                return
             win.destroy()
             api = Demo("demo", self.directory)
             self.install("demo", api, api.inventory())
-        button(actions,"ブラウザーでサインイン",lambda: connect_azure(True),True)
-        button(actions,"Azure CLI の認証を使用",lambda: connect_azure(False))
+
+        ttk.Label(body,text="Azure に接続",font=(FONT,15,"bold")).pack(anchor="w",pady=(0,6))
+        ttk.Label(body,text="Azure CLI でサインインすると、アクセスできる接続先を自動取得します。").pack(anchor="w")
+        actions = ttk.Frame(body)
+        actions.pack(fill="x",pady=8)
+        button(actions,"Azure にログイン",lambda: discover("login"),True)
+        button(actions,"Azure CLI のログインを使用",lambda: discover("cached"))
         button(actions,"デモ環境",demo)
+        ttk.Separator(body).pack(fill="x",pady=10)
+        ttk.Label(body,text="組織の登録済みアプリで接続",font=(FONT,11,"bold")).pack(anchor="w")
+        for label, var in (("アプリのクライアント ID",client),("テナント ID（シングルテナントアプリ・ゲスト接続で必要な場合）",hint)):
+            ttk.Label(body,text=label).pack(anchor="w",pady=(6,0))
+            ttk.Entry(body,textvariable=var).pack(fill="x")
+        browser_bar = ttk.Frame(body)
+        browser_bar.pack(fill="x",pady=6)
+        button(browser_bar,"登録済みアプリでサインイン",lambda: discover("browser"))
 
     def filter(self):
         clear(self.resources)

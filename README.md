@@ -21,10 +21,10 @@ CLI では計画作成時に `--batch 20 --parallel 4` のように指定しま�
 
 ## Azure への接続
 
-Azure Public Cloud に対応しています。**接続先を変更**でテナント ID とサブスクリプション ID を指定します。一度の接続では 1 サブスクリプション内のアクセス可能な論理サーバー、プール、ユーザー DB をページ送りして取得します。
+Azure Public Cloud に対応しています。GUI はログイン情報からテナント ID と有効なサブスクリプションを取得します。接続先が 1 件なら台帳を開き、複数ならサブスクリプション名・アカウント・ID の一覧から選択します。選択した 1 サブスクリプションの論理サーバー、プール、ユーザー DB を取得します。
 
-- **ブラウザーでサインイン**には自社テナントに登録したデスクトップ用のパブリッククライアントの ID を使用します。モバイル・デスクトップ用リダイレクト URI は `http://localhost:8400`、委任された API アクセスは Azure Service Management と Azure SQL Database の `user_impersonation` を構成してください。サインインと同意は組織の Entra ポリシーに従います。トークンはプロセス内に保持し、次回のためにテナント・サブスクリプション・クライアントの ID を保存します。[Microsoft の対話型認証の仕様](https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.interactivebrowsercredential?view=azure-python)
-- **Azure CLI の認証を使用**は、端末に Azure CLI がある場合に利用できます。`az login --tenant <tenant-id>` で対象アカウントにサインインします。
+- **Azure にログイン**は端末の Azure CLI を使います。アプリ登録や ID 入力は不要です。**接続先を変更 → Azure にログイン**でアカウントを選びます。すでに端末で `az login` 済みなら、**Azure CLI のログインを使用**で既存の接続先を取得できます。[Windows 版 Azure CLI](https://learn.microsoft.com/ja-jp/cli/azure/install-azure-cli-windows)
+- **登録済みアプリでサインイン**は組織のデスクトップ用アプリのクライアント ID を使用します。ログインしたディレクトリのサブスクリプションを自動取得します。シングルテナントのアプリやゲストとして別のディレクトリに接続する場合はテナント ID を指定できます。モバイル・デスクトップ用リダイレクト URI は `http://localhost:8400`、委任された API アクセスは Azure Service Management と Azure SQL Database の `user_impersonation` を構成してください。トークンはプロセス内に保持します。[Microsoft の対話型認証の仕様](https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.interactivebrowsercredential?view=azure-python)
 - **台帳・監視**には対象リソースの読み取りと `Microsoft.Insights/metrics/read` が必要です。**リソース調整**には対象 DB またはプールの write 権限が必要です。Azure RBAC と各 DB 内の SQL 権限は個別に設定します。
 - **SQL 接続**には端末で利用できる x64 版 Microsoft ODBC Driver 18 for SQL Server、Azure SQL の Entra 認証設定、対象 DB のユーザーと SQL 権限が必要です。利用する操作ごとに SELECT、DDL、インデックス操作、診断 DMV の権限を割り当ててください。端末から SQL エンドポイントに接続できるネットワーク・DNS が必要です。TLS の証明書を検証します。[ODBC Driver の配布元](https://learn.microsoft.com/en-us/sql/connect/odbc/download-odbc-driver-for-sql-server) / [Entra アクセストークンと ODBC](https://learn.microsoft.com/en-us/sql/connect/odbc/using-azure-active-directory?view=sql-server-ver17)
 

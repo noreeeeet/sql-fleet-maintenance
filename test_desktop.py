@@ -8,6 +8,7 @@ from tkinter import ttk
 from unittest.mock import patch
 
 from desktop import Console, create_root, pixels
+from providers import Subscription
 
 
 def widgets(parent):
@@ -27,6 +28,44 @@ def close_test_window(root):
 
 
 class DesktopTest(unittest.TestCase):
+    def test_login_with_blank_fields_and_subscription_choice(self):
+        tenant = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        first = Subscription("Sales",tenant,"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","user")
+        second = Subscription("Sales",tenant,"cccccccc-cccc-cccc-cccc-cccccccccccc","user")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = create_root()
+            root.withdraw()
+            app = Console(root, Path(tmp))
+            errors = []
+            root.report_callback_exception = lambda _, exc, tb: errors.append(str(exc))
+            try:
+                # Run the normal discovery and connection callbacks synchronously in the test.
+                with patch.object(app,"start",side_effect=lambda label,work,done: done(work())), \
+                     patch("desktop.cli_subscriptions") as discover, patch("desktop.Azure") as azure:
+                    azure.return_value.inventory.return_value = []
+                    discover.return_value = [first, second]
+                    app.connect()
+                    win = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+                    press(win,"Azure にログイン")
+                    discover.assert_called_once_with(login=True)
+                    azure.assert_not_called()
+                    choices = next(w for w in widgets(win) if isinstance(w,ttk.Treeview))
+                    choices.selection_set("1")
+                    root.update()
+                    press(win,"この接続先を開く")
+                    azure.assert_called_once_with(second.scope,Path(tmp),credential=None,account="user")
+                    self.assertEqual(app.scope,second.scope)
+                    discover.return_value = [first]
+                    app.connect()
+                    win = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+                    press(win,"Azure CLI のログインを使用")
+                    discover.assert_called_with(login=False)
+                    self.assertEqual(app.scope,first.scope)
+                    self.assertFalse(errors,errors)
+            finally:
+                app.db.close()
+                close_test_window(root)
+
     def test_demo_window_plan_canary_results_and_metrics(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = create_root()
