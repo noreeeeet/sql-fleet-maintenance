@@ -270,8 +270,10 @@ class Azure(ArmClient):
 
     def metrics(self, rid, minutes):
         end = now()
+        start = end - timedelta(minutes=minutes)
+        timespan = f"{start:%Y-%m-%dT%H:%M:%SZ}/{end:%Y-%m-%dT%H:%M:%SZ}"
         args = urlencode({"api-version": "2023-10-01", "metricnames": ",".join(METRICS),
-                          "timespan": (end - timedelta(minutes=minutes)).isoformat() + "/" + end.isoformat(),
+                          "timespan": timespan,
                           "aggregation": "Average,Maximum", "interval": "PT1M" if minutes <= 60 else "PT1H"})
         return points(self.request(quote(rid, safe="/") + "/providers/Microsoft.Insights/metrics?" + args).json())
 

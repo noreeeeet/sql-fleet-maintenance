@@ -5,10 +5,11 @@ import threading
 import time
 import unittest
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import fleet
 import providers
@@ -86,6 +87,24 @@ class SignInTests(unittest.TestCase):
             providers.browser_subscriptions("")
         with self.assertRaisesRegex(ValueError,"テナント ID"):
             providers.browser_subscriptions(self.sub,"bad id")
+
+
+class AzureMetricsTests(unittest.TestCase):
+    def test_timespan_uses_utc_seconds_for_graph_and_preflight(self):
+        api = providers.Azure("tenant/sub", None, credential=Mock())
+        end = datetime(2026, 12, 4, 12, 36, 41, 566486, tzinfo=timezone.utc)
+        with patch("providers.now", return_value=end), patch.object(api, "request") as request:
+            request.return_value.json.return_value = {"value": []}
+            for minutes, start, interval in (
+                (10, "2026-12-04T12:26:41Z", "PT1M"),
+                (60, "2026-12-04T11:36:41Z", "PT1M"),
+                (1440, "2026-12-03T12:36:41Z", "PT1H"),
+            ):
+                with self.subTest(minutes=minutes):
+                    api.metrics("/subscriptions/sub/resourceGroups/group", minutes)
+                    query = parse_qs(urlsplit(request.call_args.args[0]).query)
+                    self.assertEqual([start + "/2026-12-04T12:36:41Z"], query["timespan"])
+                    self.assertEqual([interval], query["interval"])
 
 
 class FleetTests(unittest.TestCase):
