@@ -22,6 +22,8 @@ TEAL = "#006e70"
 MUTED = "#526576"
 BG = "#f3f6f8"
 FONT = "Yu Gothic UI"
+RESOURCE_COLUMNS = ("リソース名", "種別", "論理サーバー", "所属プール", "SKU", "容量", "状態")
+ALL_SERVERS = "すべてのサーバー"
 ACTION = {"sql": "SQL・DDL", "index": "インデックス再構築", "scale": "リソース調整"}
 STATE = {"pending":"未実行", "running":"実行中・要確認", "unknown":"要照合", "done":"完了",
          "verified-applied":"適用を確認", "verified-not-applied":"未適用を確認", "verified-partial":"部分適用"}
@@ -137,6 +139,8 @@ class Console:
         self.count = tk.StringVar()
         self.search = tk.StringVar()
         self.kind = tk.StringVar(value="すべて")
+        self.sort_column = None
+        self.sort_descending = False
         self.tag = tk.StringVar()
         root.title("Azure SQL メンテナンス")
         window_size(root, 1100, 740)
@@ -183,13 +187,19 @@ class Console:
         ttk.Label(inv, textvariable=self.summary, font=(FONT, 14, "bold")).pack(anchor="w", pady=(0, 8))
         filters = ttk.Frame(inv)
         filters.pack(fill="x", pady=(0, 8))
+        servers = ttk.Frame(filters)
+        servers.pack(side="top", fill="x", pady=(0, 5))
+        ttk.Label(servers, text="論理サーバー").pack(side="left")
+        self.server_filter = ttk.Combobox(servers, state="readonly", width=32)
+        self.server_filter.pack(side="left", padx=(4, 12))
+        self.server_filter.bind("<<ComboboxSelected>>", lambda _: self.filter())
+        ttk.Button(servers, text="再取得", command=self.refresh).pack(side="right")
         ttk.Label(filters, text="検索").pack(side="left")
         ttk.Entry(filters, textvariable=self.search, width=24).pack(side="left", padx=(4,12))
         ttk.Combobox(filters, state="readonly", width=12, textvariable=self.kind,
                      values=("すべて","プール所属 DB","単体 DB","プール")).pack(side="left")
         ttk.Label(filters, text="タグ (キー=値)").pack(side="left", padx=(12,4))
         ttk.Entry(filters, textvariable=self.tag, width=18).pack(side="left")
-        ttk.Button(filters, text="再取得", command=self.refresh).pack(side="right")
         for var in (self.search, self.tag, self.kind):
             var.trace_add("write", lambda *_: self.filter())
         actions = ttk.Frame(inv)
@@ -198,10 +208,12 @@ class Console:
         button(actions, "負荷グラフ", self.metrics)
         button(actions, "表示中を全選択", lambda: self.resources.selection_set(self.resources.get_children()))
         ttk.Label(actions, textvariable=self.count).pack(side="right")
-        self.resources = tree(inv, ["リソース名","種別","論理サーバー","所属プール","SKU","容量","状態"],
-                              [210,105,130,140,130,65,90], True)
+        self.resources = tree(inv, RESOURCE_COLUMNS, [210,105,130,140,130,75,90], True)
+        for column in range(len(RESOURCE_COLUMNS)):
+            self.resources.heading(column, command=lambda c=column: self.sort_resources(c))
         self.resources.bind("<<TreeviewSelect>>", lambda _: self.selection_count())
-        self.resources.bind("<Double-1>", lambda _: self.metrics())
+        self.resources.bind("<Double-1>", lambda e: self.metrics()
+                            if self.resources.identify_region(e.x, e.y) == "cell" and self.resources.identify_row(e.y) else None)
         bar = ttk.Frame(hist)
         bar.pack(side="bottom", fill="x", pady=(8, 0))
         button(bar, "計画・結果を開く", self.open_selected, True)
@@ -257,6 +269,10 @@ class Console:
             self.root.after(100, self.dispatch)
 
     def install(self, scope, api, catalog):
+        server = self.server_filter.get() if scope == self.scope else ALL_SERVERS
+        servers = sorted({r["server"] for r in catalog}, key=str.casefold)
+        self.server_filter.configure(values=(ALL_SERVERS, *servers))
+        self.server_filter.set(server if server in servers else ALL_SERVERS)
         self.scope, self.api, self.catalog = scope, api, catalog
         self.by_id = {r["id"]: r for r in catalog}
         self.context.set("デモ環境  /  ローカル" if scope == "demo" else
@@ -265,7 +281,7 @@ class Console:
         pooled = sum(bool(r["pool"]) for r in dbs)
         self.summary.set(f"{len(dbs):,} データベース     {pooled:,} プール所属     {len(dbs)-pooled:,} 単体     "
                          f"{len(catalog)-len(dbs):,} プール")
-        self.filter()
+        self.filter(preserve_selection=False)
         self.history()
 
     def refresh(self):
@@ -354,20 +370,46 @@ class Console:
         browser_bar.pack(fill="x",pady=6)
         button(browser_bar,"登録済みアプリでサインイン",lambda: discover("browser"))
 
-    def filter(self):
+    def sort_resources(self, column):
+        self.sort_descending = column == self.sort_column and not self.sort_descending
+        self.sort_column = column
+        for i, title in enumerate(RESOURCE_COLUMNS):
+            arrow = (" ▼" if self.sort_descending else " ▲") if i == column else ""
+            self.resources.heading(i, text=title + arrow)
+        self.filter()
+
+    def filter(self, preserve_selection=True):
+        selected = set(self.resources.selection()) if preserve_selection else set()
         clear(self.resources)
         search = self.search.get().strip().casefold()
         tag = self.tag.get().strip()
+        server = self.server_filter.get()
+        kind_filter = self.kind.get()
+        rows = []
         for r in self.catalog:
+            if server != ALL_SERVERS and r["server"] != server:
+                continue
             kind = "プール" if r["kind"] == "pool" else ("プール所属 DB" if r["pool"] else "単体 DB")
-            if self.kind.get() not in ("すべて",kind):
+            if kind_filter not in ("すべて",kind):
                 continue
             if search and search not in (r["id"] + " " + r["pool"]).casefold():
                 continue
             if tag and tag not in [f"{k}={v}" for k,v in r["tags"].items()]:
                 continue
-            self.resources.insert("", "end", iid=r["id"], values=(r["name"],kind,r["server"],
-                r["pool"].rsplit("/",1)[-1] or "—",r["sku"].get("name",""),r["sku"].get("capacity","—"),r["state"]))
+            capacity = r["sku"].get("capacity")
+            values = (r["name"], kind, r["server"], r["pool"].rsplit("/", 1)[-1] or "—",
+                      r["sku"].get("name") or "", capacity if capacity is not None else "—", r["state"] or "")
+            rows.append((r["id"], values))
+        column = self.sort_column
+        if column == RESOURCE_COLUMNS.index("容量"):
+            rows.sort(key=lambda row: -1 if row[1][column] == "—" else row[1][column],
+                      reverse=self.sort_descending)
+        elif column is not None:
+            rows.sort(key=lambda row: row[1][column].casefold(), reverse=self.sort_descending)
+        for rid, values in rows:
+            self.resources.insert("", "end", iid=rid, values=values)
+        if selected:
+            self.resources.selection_set([rid for rid, _ in rows if rid in selected])
         self.selection_count()
 
     def selection_count(self):

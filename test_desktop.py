@@ -28,6 +28,64 @@ def close_test_window(root):
 
 
 class DesktopTest(unittest.TestCase):
+    def test_inventory_sort_and_server_filter_keep_only_visible_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = create_root()
+            root.withdraw()
+            app = Console(root, Path(tmp))
+            try:
+                sample = app.catalog[1]
+                def resource(server, name, capacity):
+                    return dict(sample, server=server, name=name, pool="", id=f"/servers/{server}/databases/{name}",
+                                sku={"name": "sku", "capacity": capacity})
+                small = resource("east", "orders", 2)
+                large = resource("east", "archive", 100)
+                other = resource("east-2", "orders", 10)
+                records = [large, other, small]
+                app.install("demo", app.api, records)
+                view = app.resources
+                def click(column):
+                    root.tk.call(view.heading(column, "command"))
+                def choose(server):
+                    app.server_filter.set(server)
+                    app.server_filter.event_generate("<<ComboboxSelected>>")
+
+                self.assertEqual(("すべてのサーバー", "east", "east-2"), app.server_filter["values"])
+                view.selection_set([small["id"], other["id"]])
+                click(5)
+                self.assertEqual((small["id"], other["id"], large["id"]), view.get_children())
+                self.assertEqual({small["id"], other["id"]}, set(view.selection()))
+                click(5)
+                self.assertEqual((large["id"], other["id"], small["id"]), view.get_children())
+                self.assertEqual("容量 ▼", view.heading(5, "text"))
+                choose("east")
+                self.assertEqual((large["id"], small["id"]), view.get_children())
+                self.assertEqual([small], app.selected())
+                press(root, "表示中を全選択")
+                self.assertEqual({small["id"], large["id"]}, set(view.selection()))
+                app.search.set("orders")
+                app.tag.set("Role=ClientDB")
+                app.kind.set("単体 DB")
+                self.assertEqual([small], app.selected())
+                choose("すべてのサーバー")
+                self.assertEqual((other["id"], small["id"]), view.get_children())
+                self.assertEqual([small], app.selected())
+                choose("east")
+                app.search.set("")
+                click(0)
+                self.assertEqual("リソース名 ▲", view.heading(0, "text"))
+                self.assertEqual("容量", view.heading(5, "text"))
+                app.install("demo", app.api, records)
+                self.assertEqual("east", app.server_filter.get())
+                self.assertEqual((large["id"], small["id"]), view.get_children())
+                self.assertFalse(view.selection())
+                app.install("demo", app.api, [other])
+                self.assertEqual("すべてのサーバー", app.server_filter.get())
+                self.assertEqual((other["id"],), view.get_children())
+            finally:
+                app.db.close()
+                close_test_window(root)
+
     def test_login_with_blank_fields_and_subscription_choice(self):
         tenant = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         first = Subscription("Sales",tenant,"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","user")
