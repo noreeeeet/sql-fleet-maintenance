@@ -722,12 +722,15 @@ def launch():
         root.withdraw()
         import pyodbc
         from azure.identity import InteractiveBrowserCredential
+        from providers import cli_json
         import requests
         with tempfile.TemporaryDirectory() as tmp:
             app = Console(root,Path(tmp))
             try:
                 if len(app.resources.get_children()) != 1033:
                     raise RuntimeError("デモ台帳を読み込めません")
+                if cli_json('["本番"]'.encode("cp932")) != ["本番"]:
+                    raise RuntimeError("日本語の Azure CLI 出力を読み込めません")
                 pyodbc.drivers()
                 InteractiveBrowserCredential().close()
                 requests.Session().close()

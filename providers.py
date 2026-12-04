@@ -138,6 +138,18 @@ def subscription_choices(records, tenant="", account=""):
     return sorted(choices.values(), key=lambda c: (c.name.casefold(), c.scope, c.account))
 
 
+def cli_json(output):
+    try:
+        return json.loads(output)
+    except UnicodeDecodeError:
+        # The Windows CLI launcher can emit CP932 even when UTF-8 was requested.
+        try:
+            text = output.decode("cp932")
+        except UnicodeDecodeError:
+            raise ValueError("Azure CLI の出力を読み取れませんでした。UTF-8 または日本語 Windows の文字コード（CP932）が必要です") from None
+        return json.loads(text)
+
+
 def cli_subscriptions(login):
     executable = shutil.which("az")
     if not executable:
@@ -153,9 +165,15 @@ def cli_subscriptions(login):
     except subprocess.TimeoutExpired:
         raise ValueError("Azure CLI がタイムアウトしました。サインインをやり直してください") from None
     if result.returncode:
-        detail = result.stderr.decode("utf-8", "replace").strip()[-800:]
-        raise ValueError(f"Azure CLI の認証を確認してください。\n{detail}")
-    records = json.loads(result.stdout)
+        try:
+            detail = result.stderr.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            detail = result.stderr.decode("cp932", errors="replace")
+        raise ValueError(f"Azure CLI の認証を確認してください。\n{detail.strip()[-800:]}")
+    try:
+        records = cli_json(result.stdout)
+    except json.JSONDecodeError:
+        raise ValueError("Azure CLI の接続先一覧を JSON として読み取れませんでした") from None
     if not login and not records:
         raise ValueError("Azure CLI のログイン情報がありません。「Azure にログイン」を選んでください")
     return subscription_choices(records)

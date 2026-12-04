@@ -18,6 +18,29 @@ class SignInTests(unittest.TestCase):
     tenant = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     sub = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
+    def test_cli_japanese_subscription_names(self):
+        name = "本番環境・物流"
+        owner = "運用 太郎"
+        profile = dict(tenantId=self.tenant, id=self.sub, state="Enabled", name=name, user={"name":owner})
+        text = json.dumps([profile],ensure_ascii=False)
+        with patch("providers.shutil.which",return_value="az"), patch("providers.subprocess.run") as run:
+            for encoding in ("cp932","utf-8","utf-8-sig","utf-16"):
+                data = text.encode(encoding)
+                if encoding == "cp932":
+                    data = b" " * (255 - data.index(name.encode("cp932"))) + data
+                    self.assertEqual(0x96, data[255])
+                for login in (False, True):
+                    with self.subTest(encoding=encoding,login=login):
+                        run.return_value = SimpleNamespace(returncode=0,stdout=data)
+                        self.assertEqual([providers.Subscription(name,self.tenant,self.sub,owner)],
+                                         providers.cli_subscriptions(login))
+            run.return_value = SimpleNamespace(returncode=1,stderr="本番環境の認証エラー".encode("cp932"))
+            with self.assertRaisesRegex(ValueError,"本番環境の認証エラー"):
+                providers.cli_subscriptions(False)
+            run.return_value = SimpleNamespace(returncode=0,stdout=b'["\x81"]')
+            with self.assertRaisesRegex(ValueError,"Azure CLI の出力"):
+                providers.cli_subscriptions(False)
+
     def test_cli_discovery_and_missing_session(self):
         item = dict(name="Demo", tenantId=self.tenant, id=self.sub, state="Enabled",
                     cloudName="AzureCloud", user={"name":"operator"})
