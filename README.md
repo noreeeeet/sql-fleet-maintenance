@@ -69,7 +69,7 @@ python -m venv .venv
 実行ファイルを再ビルドする場合は、仮想環境に PyInstaller をインストールして次のコマンドを実行します。
 
 ```powershell
-.\.venv\Scripts\python.exe -m PyInstaller --onefile --windowed --name SqlFleet --manifest SqlFleet.manifest --copy-metadata azure-identity --collect-data msal desktop.py
+.\.venv\Scripts\python.exe -m PyInstaller --onefile --windowed --name SqlFleet --icon assets/sqlfleet.ico --add-data "assets/sqlfleet.ico:assets" --manifest SqlFleet.manifest --copy-metadata azure-identity --collect-data msal desktop.py
 ```
 
 CLI は GUI と同じ計画・実行エンジンを使用します。`python fleet.py --help` でサブコマンドを確認できます。検証では `python fleet.py --state .\demo-state inventory --tag Role=ClientDB` のように作業領域を分けられます。

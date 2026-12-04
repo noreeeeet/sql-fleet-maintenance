@@ -40,7 +40,10 @@ def create_root():
         # The EXE declares this in its manifest. Set it before Tk for source launches too.
         from ctypes import windll
         windll.user32.SetProcessDPIAware()
-    return tk.Tk()
+    root = tk.Tk()
+    if sys.platform == "win32":
+        root.iconbitmap(default=str(Path(__file__).resolve().parent / "assets" / "sqlfleet.ico"))
+    return root
 
 
 def pixels(widget, logical):
