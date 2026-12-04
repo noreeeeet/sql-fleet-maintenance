@@ -18,6 +18,18 @@ class SignInTests(unittest.TestCase):
     tenant = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     sub = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
+    def test_cli_token_commands_use_only_the_selected_subscription(self):
+        api = providers.Azure(f"{self.tenant}/{self.sub}", None)
+        output = json.dumps({"accessToken": "test-token", "expires_on": int(time.time()) + 600})
+        with patch("shutil.which", return_value="az"), patch("subprocess.check_output", return_value=output) as run:
+            for resource in (providers.ARM, "https://database.windows.net"):
+                self.assertEqual("test-token", api.access_token(resource + "/.default"))
+                argv = run.call_args.args[0]
+                self.assertEqual(["account", "get-access-token"], argv[1:3])
+                self.assertEqual(self.sub, argv[argv.index("--subscription") + 1])
+                self.assertNotIn("--tenant", argv)
+                self.assertEqual(resource, argv[argv.index("--resource") + 1])
+
     def test_cli_japanese_subscription_names(self):
         name = "本番環境・物流"
         owner = "運用 太郎"

@@ -241,7 +241,8 @@ class Azure(ArmClient):
         from azure.identity import AzureCliCredential
         self.tenant, self.sub = scope.split("/")
         self.account = account
-        super().__init__(credential or AzureCliCredential(tenant_id=self.tenant, subscription=self.sub))
+        # az account get-access-token resolves the tenant from the selected subscription.
+        super().__init__(credential or AzureCliCredential(subscription=self.sub))
         self.root = f"/subscriptions/{self.sub}/providers/Microsoft.Sql/servers"
 
     def check_sql_client(self):
