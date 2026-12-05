@@ -83,7 +83,7 @@ class DesktopTest(unittest.TestCase):
                 self.assertFalse(save.instate(["disabled"]))
                 picker.canary.set(second["id"])
                 self.wait_for(root,lambda: not app.busy)
-                self.assertEqual([("dbo","orders","ix_orders_amount")],picker.rows)
+                self.assertEqual([("dbo","orders",name) for name in ("ix_orders_amount","ix_orders_amount_id")],picker.rows)
                 self.assertTrue(save.instate(["disabled"]))
                 picker.canary.set(first["id"])
                 self.wait_for(root,lambda: not app.busy)
@@ -103,6 +103,47 @@ class DesktopTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "再構築対象"):
                     fleet.run(app.db,app.api,app.scope,app.directory,args,lambda _: None)
                 self.assertEqual(["done","pending"],[r["status"] for r in fleet.load(app.db,plan,app.scope)[2]])
+            finally:
+                app.db.close()
+                close_test_window(root)
+
+    def test_bulk_review_requires_consent_and_plans_only_selected_methods(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = create_root()
+            root.withdraw()
+            app = Console(root, Path(tmp))
+            try:
+                app.resources.selection_set([r["id"] for r in app.catalog[1:3]])
+                app.add_targets()
+                app.editor()
+                editor = root.grab_current()
+                picker = next(w for w in widgets(editor) if isinstance(w,IndexPicker))
+                next(w for w in widgets(editor) if isinstance(w,ttk.Notebook)).select(1)
+                self.wait_for(root,lambda: len(picker.rows) == 2)
+                picker.view.selection_set(picker.view.get_children())
+                root.update()
+                with patch.object(app.api,"diagnose_index",wraps=app.api.diagnose_index) as diagnose:
+                    press(editor,"選択済みDBで一括診断…")
+                    preview = root.grab_current()
+                    self.assertIn("負荷",preview.title())
+                    press(preview,"戻る")
+                    diagnose.assert_not_called()
+                    press(editor,"選択済みDBで一括診断…")
+                    press(root.grab_current(),"診断SQLを実行")
+                    self.wait_for(root,lambda: not app.busy)
+                    self.assertEqual(4,diagnose.call_count)
+                    result = root.grab_current()
+                    self.assertEqual("一括診断の結果",result.title())
+                    save = next(w for w in widgets(result) if isinstance(w,ttk.Button) and w["text"]=="選んだ対象で計画を保存して確認")
+                    self.assertTrue(save.instate(["disabled"]))
+                    press(result,"再構築候補を追加（2）")
+                    save.invoke()
+                    plan = app.jobs.selection()[0]
+                    _,spec,rows = fleet.load(app.db,plan,app.scope)
+                    self.assertTrue(spec["diagnosed_indexes"])
+                    self.assertEqual(["pending"]*2,[r["status"] for r in rows])
+                    import json
+                    self.assertTrue(all(json.loads(r["target"])["index_work"]["index_method"]=="rebuild" for r in rows))
             finally:
                 app.db.close()
                 close_test_window(root)

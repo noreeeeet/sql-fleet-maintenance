@@ -47,21 +47,27 @@ class IndexDiagnosis:
     scans: int | None
     page_locks: bool
 
-    def advice(self):
+    def assessment(self):
         if self.pages == 0 or self.fragmentation is None or self.density is None:
-            return "判断保留", "リーフページの測定値がそろっていません。"
+            return "defer", "リーフページの測定値がそろっていません。"
         if self.pages < 1000:
-            return "今回は見送り", "1,000ページ未満で、物理配置を改善する効果が小さいと見込まれます。"
+            return "skip", "1,000ページ未満で、物理配置を改善する効果が小さいと見込まれます。"
         if not self.scans:
-            return "判断保留", "使用統計にスキャン実績がありません。統計のリセットや実際のクエリ負荷を確認してください。"
+            return "defer", "使用統計にスキャン実績がありません。統計のリセットや実際のクエリ負荷を確認してください。"
         sparse = self.density <= (self.fill_factor or 100) - 15
         if self.fragmentation < 5 and not sparse:
-            return "今回は見送り", "断片化が少なく、設定したフィルファクターに対するページ密度の低下も小さい状態です。"
+            return "skip", "断片化が少なく、設定したフィルファクターに対するページ密度の低下も小さい状態です。"
         if self.fragmentation >= 30 and sparse:
-            return "再構築を検討", "スキャン実績があり、断片化とページ密度の低下がともに目立ちます。I/O遅延と作業時間を確認してください。"
+            return "rebuild", "スキャン実績があり、断片化とページ密度の低下がともに目立ちます。I/O遅延と作業時間を確認してください。"
         if not self.page_locks:
-            return "判断保留", "ページロックが無効で再編成できません。実際の読み取り性能への影響を確認して再構築を検討してください。"
-        return "再編成を推奨", "スキャン実績があり、断片化またはページ密度に改善の余地があります。再編成後に効果を比較してください。"
+            return "defer", "ページロックが無効で再編成できません。実際の読み取り性能への影響を確認して再構築を検討してください。"
+        return "reorganize", "スキャン実績があり、断片化またはページ密度に改善の余地があります。再編成後に効果を比較してください。"
+
+
+    def advice(self):
+        method, reason = self.assessment()
+        labels = {"skip": "今回は見送り", "defer": "判断保留", "reorganize": "再編成を推奨", "rebuild": "再構築を検討"}
+        return labels[method], reason
 
 
 def now():
@@ -413,31 +419,41 @@ class Azure(ArmClient):
                 cursor.execute(catalog + " ORDER BY s.name, t.name, i.name")
             return [tuple(row) for row in cursor]
 
-    def diagnose_index(self, target, names):
+    @contextmanager
+    def index_diagnostics(self, target):
         with closing(self.sql_connection(target)) as db:
+            db.autocommit = True
             db.timeout = 60
-            c = db.cursor()
-            verify_sql_target(c, target)
-            c.execute("SELECT i.object_id, i.index_id, i.fill_factor, i.allow_page_locks"
-                      + INDEX_SOURCE + INDEX_NAMES, *names)
-            row = c.fetchone()
-            if row is None or not row[0] or not row[1]:
-                raise ValueError("選択したインデックスが見つかりません。候補を再取得してください。")
-            obj, idx, fill, locks = row
-            c.execute("SELECT user_scans FROM sys.dm_db_index_usage_stats WHERE database_id=DB_ID() "
-                      "AND object_id=? AND index_id=?", obj, idx)
-            usage = c.fetchone()
-            cancel = read_cancel.get()
-            if cancel and cancel.is_set():
-                raise CancelledError()
-            c.execute(INDEX_PHYSICAL, obj, idx)
-            partitions = [r for r in c if r[0] > 0]
-            pages = sum(r[0] for r in partitions)
-            def weighted(column):
-                if pages and all(r[column] is not None for r in partitions):
-                    return sum(r[0] * r[column] for r in partitions) / pages
-                return None
-            return IndexDiagnosis(pages, weighted(1), weighted(2), fill, usage[0] if usage else None, bool(locks))
+            cursor = db.cursor()
+            verify_sql_target(cursor, target)
+            yield lambda names: self.read_index_diagnosis(cursor, names)
+
+    def diagnose_index(self, target, names):
+        with self.index_diagnostics(target) as diagnose:
+            return diagnose(names)
+
+    @staticmethod
+    def read_index_diagnosis(c, names):
+        c.execute("SELECT i.object_id, i.index_id, i.fill_factor, i.allow_page_locks"
+                  + INDEX_SOURCE + INDEX_NAMES, *names)
+        row = c.fetchone()
+        if row is None or not row[0] or not row[1]:
+            raise ValueError("選択したインデックスが見つかりません。候補を再取得してください。")
+        obj, idx, fill, locks = row
+        c.execute("SELECT user_scans FROM sys.dm_db_index_usage_stats WHERE database_id=DB_ID() "
+                  "AND object_id=? AND index_id=?", obj, idx)
+        usage = c.fetchone()
+        cancel = read_cancel.get()
+        if cancel and cancel.is_set():
+            raise CancelledError()
+        c.execute(INDEX_PHYSICAL, obj, idx)
+        partitions = [r for r in c if r[0] > 0]
+        pages = sum(r[0] for r in partitions)
+        def weighted(column):
+            if pages and all(r[column] is not None for r in partitions):
+                return sum(r[0] * r[column] for r in partitions) / pages
+            return None
+        return IndexDiagnosis(pages, weighted(1), weighted(2), fill, usage[0] if usage else None, bool(locks))
 
     def execute(self, target, spec, cancellation=None):
         if spec["action"] == "scale":
@@ -528,9 +544,15 @@ class Demo:
                      average=10 + (seed + n + j) % 35, maximum=20 + (seed + n + j) % 35)
                 for n in range(minutes - 1, -1, -1 if minutes <= 60 else -60) for j, m in enumerate(METRICS)]
 
+    @contextmanager
+    def index_diagnostics(self, target):
+        yield lambda names: self.diagnose_index(target, names)
+
     def diagnose_index(self, target, names):
         if not self.list_indexes(target, names):
             raise ValueError("デモDBでインデックスを確認できません")
+        if names[2] == "ix_orders_amount_id":
+            return IndexDiagnosis(12500, 42.0, 69.0, 100, 78, True)
         return IndexDiagnosis(4800, 18.5, 88.0, 100, 42, True)
 
     def list_indexes(self, target, names=None, *, require_page_locks=False):
@@ -541,7 +563,7 @@ class Demo:
                     WHERE type='index' AND sql IS NOT NULL ORDER BY tbl_name, name""").fetchall()
         else:
             # Demo databases are provisioned on their first execution.
-            rows = [("dbo", "orders", "ix_orders_amount")]
+            rows = [("dbo", "orders", name) for name in ("ix_orders_amount", "ix_orders_amount_id")]
         return rows if names is None else [row for row in rows if row == names]
 
     def execute(self, target, spec, cancellation=None):
@@ -550,10 +572,14 @@ class Demo:
                 db.execute("INSERT OR REPLACE INTO sizes VALUES (?,?)", (target["id"], json.dumps(spec["sku"])))
                 db.commit()
             return [{"sku": spec["sku"]}]
-        with closing(sqlite3.connect(self.directory / (target["uid"] + ".sqlite"))) as db:
+        path = self.directory / (target["uid"] + ".sqlite")
+        new_database = not path.exists()
+        with closing(sqlite3.connect(path)) as db:
             db.executescript("CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, amount INT);"
                              "CREATE INDEX IF NOT EXISTS ix_orders_amount ON orders(amount);"
                              "INSERT OR IGNORE INTO orders VALUES(1,1200),(2,800);")
+            if new_database:
+                db.execute("CREATE INDEX IF NOT EXISTS ix_orders_amount_id ON orders(amount, id)")
             db.execute("BEGIN")
             with cancellation.watch(db.interrupt) if cancellation else nullcontext():
                 if spec.get("check"):

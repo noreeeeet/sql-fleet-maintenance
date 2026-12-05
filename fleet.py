@@ -11,13 +11,14 @@ import sqlite3
 import sys
 import uuid
 from collections import Counter, defaultdict, deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import closing, contextmanager
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path
 from threading import Event, Lock
 
-from providers import Azure, Demo, azure_id, check_load, now, rebuild_sql
+from providers import Azure, Demo, IndexDiagnosis, azure_id, check_load, now, read_cancel, rebuild_sql
 
 DEFAULT_PARALLEL = 4
 MAX_PARALLEL = 128
@@ -157,6 +158,72 @@ def distribute_targets(targets, parallel):
     return ordered
 
 
+@dataclass(frozen=True)
+class IndexFinding:
+    target: dict
+    names: tuple
+    measured: str
+    data: IndexDiagnosis | None
+    error: str = ""
+
+    def method(self):
+        return self.data.assessment()[0] if self.data else "error"
+
+
+def diagnose_indexes(api, targets, names, progress):
+    findings = []
+    total = len(targets) * len(names)
+    cancel = read_cancel.get()
+    for target in targets:
+        if cancel and cancel.is_set():
+            raise CancelledError()
+        with ExitStack() as stack:
+            try:
+                diagnose = stack.enter_context(api.index_diagnostics(target))
+            except CancelledError:
+                raise
+            except Exception as exc:
+                findings.extend(IndexFinding(target, index, now().isoformat(), None, str(exc)[:2000]) for index in names)
+                continue
+            for index in names:
+                if cancel and cancel.is_set():
+                    raise CancelledError()
+                progress(f"{len(findings) + 1:,} / {total:,} 件　{target['server']} / {target['name']}　{' / '.join(index)}")
+                try:
+                    data = diagnose(index)
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    finding = IndexFinding(target, index, now().isoformat(), None, str(exc)[:2000])
+                else:
+                    finding = IndexFinding(target, index, now().isoformat(), data)
+                findings.append(finding)
+    return findings
+
+
+def diagnosed_targets(targets, findings):
+    grouped = defaultdict(dict)
+    for row in findings:
+        method = row.method()
+        if method not in ("reorganize", "rebuild"):
+            raise ValueError("保守候補に該当する診断結果だけを選択してください")
+        by_index = grouped[row.target["id"]]
+        if row.names in by_index:
+            raise ValueError("同じ対象インデックスが重複しています")
+        by_index[row.names] = row
+    expanded = []
+    for target in targets:
+        for row in grouped.pop(target["id"], {}).values():
+            if row.target != target:
+                raise ValueError("診断時と対象DBの構成が異なります")
+            op = dict(schema=row.names[0], table=row.names[1], index=row.names[2], index_method=row.method())
+            op["sql"] = rebuild_sql(*row.names, row.method())
+            expanded.append(dict(target, index_work=dict(**op, measured=row.measured, diagnosis=asdict(row.data))))
+    if not expanded or grouped:
+        raise ValueError("診断済みの対象DB・インデックスを選択してください")
+    return expanded
+
+
 def create(db, api, scope, args, catalog=None):
     if catalog is None:
         catalog = api.inventory()
@@ -186,11 +253,12 @@ def create(db, api, scope, args, catalog=None):
     else:
         spec["parallel"] = args.parallel
         parallel_slots = min(args.batch, args.parallel)
-        if parallel_slots > 1:
-            targets = distribute_targets(targets, parallel_slots)
         if any(r["kind"] != "db" or r["name"].lower() == "master" for r in targets):
             raise ValueError("SQL と index の対象はユーザー DB に限定されます")
-        if args.action == "index":
+        if args.action == "index" and hasattr(args, "index_findings"):
+            targets = diagnosed_targets(targets, args.index_findings)
+            spec["diagnosed_indexes"] = True
+        elif args.action == "index":
             if not all((args.schema, args.table, args.index)):
                 raise ValueError("--schema --table --index が必要です")
             method = getattr(args, "index_method", "rebuild")
@@ -205,6 +273,8 @@ def create(db, api, scope, args, catalog=None):
                 spec["sql"] = script(args.file)
             else:
                 raise ValueError("--file に SQL ファイルを指定してください")
+        if parallel_slots > 1:
+            targets = distribute_targets(targets, parallel_slots)
         if args.check:
             spec["check"] = script(args.check)
         elif getattr(args, "check_text", None):
@@ -251,6 +321,13 @@ def phase(p, spec, rows):
     return batch, token
 
 
+def task_label(target):
+    op = target.get("index_work")
+    if op:
+        return f"{target['id']}　{op['sql']}"
+    return target["id"]
+
+
 def show(db, plan, scope, full):
     p, spec, rows = load(db, plan, scope)
     batch, token = phase(p, spec, rows)
@@ -267,7 +344,7 @@ def show(db, plan, scope, full):
     print("対象", len(rows), "件", encode(Counter(r["status"] for r in rows)))
     for r in rows if full else (batch[:5] or rows[:1]):
         t = json.loads(r["target"])
-        print(r["n"], r["status"], t["id"], encode(t["sku"]), r["error"] or "")
+        print(r["n"], r["status"], task_label(t), encode(t["sku"]), r["error"] or "")
     if token:
         print(f"次回 {batch[0]['n']}～{batch[-1]['n']} 件目の未実行 {len(batch)} 件   承認文字列 {token}")
     if not full:
@@ -301,6 +378,10 @@ def run_target(directory, api, plan, n, target, spec, halt, journal_lock, cancel
             halt.set()
             raise PlanStopped("未開始分を停止しました")
         try:
+            if spec.get("diagnosed_indexes"):
+                target = target.copy()
+                work = target.pop("index_work")
+                spec = dict(spec, index_from_catalog=True, **work)
             preflight(api, target, spec)
         except BaseException as exc:
             halt.set()
@@ -418,23 +499,31 @@ def run(db, api, scope, directory, args, progress=None, cancellation=None):
 
 
 def export(db, args, scope):
-    load(db, args.plan, scope)
+    _, spec, _ = load(db, args.plan, scope)
     fields = ("resource_id", "status", "set", "row", "columns", "values", "truncated", "detail")
+    diagnosed = spec.get("diagnosed_indexes")
+    if diagnosed:
+        fields += ("schema", "table", "index", "index_method", "measured")
     with args.out.open("x", encoding="utf-8-sig" if args.csv else "utf-8", newline="") as f:
         csvout = csv.writer(f)
         if args.csv:
             csvout.writerow(fields)
         for row in db.execute("SELECT * FROM tasks WHERE plan=? ORDER BY n", (args.plan,)):
-            target = json.loads(row["target"])["id"]
+            resource = json.loads(row["target"])
+            target = resource["id"]
             data = json.loads(row["result"] or "[]")
             if not args.csv:
-                print(encode(dict(resource_id=target, status=row["status"], results=data, error=row["error"])), file=f)
+                record = dict(resource_id=target, status=row["status"], results=data, error=row["error"])
+                if diagnosed:
+                    record["index_work"] = resource["index_work"]
+                print(encode(record), file=f)
                 continue
             for i, s in enumerate(data or [{}], 1):
                 for j, values in enumerate(s.get("rows") or [None], 1):
+                    extra = tuple(resource["index_work"][k] for k in fields[8:]) if diagnosed else ()
                     csvout.writerow((target, row["status"], i, j if values is not None else "",
                                      encode(s.get("columns", [])), encode(values), s.get("truncated", False),
-                                     encode(row["error"] or {k:v for k,v in s.items() if k not in ("columns","rows","truncated")})))
+                                     encode(row["error"] or {k:v for k,v in s.items() if k not in ("columns","rows","truncated")})) + extra)
 
 
 def bounded(lo, hi):

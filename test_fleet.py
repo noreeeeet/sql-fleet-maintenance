@@ -124,6 +124,24 @@ class AzureSqlCancelTests(unittest.TestCase):
 
 
 class AzureIndexCatalogTests(unittest.TestCase):
+    def test_bulk_opens_once_per_db_and_excludes_unreachable_db(self):
+        api = providers.Azure("tenant/sub", None, credential=Mock())
+        targets = [dict(server="srv", name=name) for name in ("offline", "orders")]
+        names = [("dbo","sales",index) for index in ("ix_A","ix_B")]
+        with patch.object(api,"sql_connection") as connect:
+            db = connect.return_value
+            connect.side_effect = [ConnectionError("offline"), db]
+            cursor = db.cursor.return_value
+            cursor.fetchone.side_effect = [("orders",), (91,2,100,True),(5,), (91,3,100,True),(9,)]
+            cursor.__iter__.return_value = [(5000,10.,85.)]
+            findings = fleet.diagnose_indexes(api,targets,names,lambda _: None)
+            self.assertEqual(["error","error","reorganize","reorganize"],[r.method() for r in findings])
+            self.assertEqual(2,connect.call_count)
+            self.assertTrue(db.autocommit)
+            queries = [c.args[1:] for c in cursor.execute.call_args_list if c.args[0] == providers.INDEX_PHYSICAL]
+            self.assertEqual([(91,2),(91,3)],queries)
+            db.close.assert_called_once()
+
     def test_physical_diagnosis_only_queries_exact_index_and_weights_partitions(self):
         api = providers.Azure("tenant/sub", None, credential=Mock())
         target, names = {"name": "orders"}, ("dbo", "orders", "ix_amount")
@@ -511,6 +529,49 @@ class FleetTests(unittest.TestCase):
         self.assertEqual("done",task["status"])
         result = self.db.execute("SELECT result FROM tasks WHERE plan=?", (plan,)).fetchone()[0]
         self.assertIn("模擬実行",json.loads(result)[0]["demo"])
+
+    def test_mixed_diagnoses_keep_db_index_and_method_bound_through_execution(self):
+        targets = self.items[1:4]
+        names = [("dbo","orders","ix_orders_amount"),("dbo","orders","ix_orders_amount_id")]
+        outcomes = [providers.IndexDiagnosis(8000,40,65,100,17,True),
+                    providers.IndexDiagnosis(50,40,65,100,17,True),
+                    providers.IndexDiagnosis(8000,16,91,100,8,True),
+                    ValueError("missing"), providers.IndexDiagnosis(8000,40,65,100,None,True),
+                    providers.IndexDiagnosis(8000,40,65,100,17,True)]
+        with patch.object(self.api,"diagnose_index",side_effect=outcomes):
+            findings = fleet.diagnose_indexes(self.api,targets,names,lambda _:None)
+        self.assertEqual(["rebuild","skip","reorganize","error","defer","rebuild"],[r.method() for r in findings])
+        args = fleet.parser().parse_args(["plan","index"])
+        args.id = [r["id"] for r in targets]
+        args.canary = args.id[0]
+        args.index_findings = findings
+        with self.assertRaisesRegex(ValueError,"保守候補"):
+            fleet.create(self.db,self.api,"demo",args,self.items)
+        args.index_findings = [findings[i] for i in (0,2,5)]
+        plan = fleet.create(self.db,self.api,"demo",args,self.items)
+        with patch.object(self.api,"execute",wraps=self.api.execute) as execute:
+            self.run_phase(plan)
+            self.assertEqual(["done","pending","pending"],self.statuses(plan))
+            self.run_phase(plan)
+        actual = [(c.args[0]["id"], c.args[1]["index"], c.args[1]["index_method"]) for c in execute.call_args_list]
+        self.assertCountEqual([(targets[0]["id"],names[0][2],"rebuild"),(targets[1]["id"],names[0][2],"reorganize"),
+                               (targets[2]["id"],names[1][2],"rebuild")],actual)
+        self.assertEqual(["done"]*3,self.statuses(plan))
+        args.plan, args.out, args.csv = plan, self.directory/"results.jsonl", False
+        fleet.export(self.db,args,"demo")
+        self.assertEqual(3,len([json.loads(row)["index_work"]["diagnosis"] for row in args.out.read_text(encoding="utf-8").splitlines()]))
+
+    def test_cancel_bulk_diagnosis_stops_before_next_index(self):
+        cancel = threading.Event()
+        value = providers.read_cancel.set(cancel)
+        self.addCleanup(providers.read_cancel.reset,value)
+        def diagnose(*args):
+            cancel.set()
+            return providers.IndexDiagnosis(100,5,95,100,0,True)
+        with patch.object(self.api,"diagnose_index",side_effect=diagnose) as run:
+            with self.assertRaises(fleet.CancelledError):
+                fleet.diagnose_indexes(self.api,self.items[1:3],[("dbo","orders","ix")],lambda _:None)
+            self.assertEqual(1,run.call_count)
 
     def test_result_truncation_and_precondition(self):
         with closing(sqlite3.connect(":memory:")) as db:
