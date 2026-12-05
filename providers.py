@@ -12,7 +12,9 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
+from concurrent.futures import CancelledError
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,11 +24,47 @@ ARM = "https://management.azure.com"
 SQL_API = "?api-version=2023-08-01"
 METRICS = ("cpu_percent", "physical_data_read_percent", "log_write_percent")
 ROW_LIMIT = 1000
+read_cancel = ContextVar("read_cancel", default=None)
 RESULT_BYTES = 2_000_000
 
 
 def now():
     return datetime.now(timezone.utc)
+
+
+class SqlCancellation:
+    """Statement handles belong to one approved batch and stay open during cancellation."""
+    def __init__(self):
+        self.requested = threading.Event()
+        self.lock = threading.Lock()
+        self.handles = set()
+
+    def check(self):
+        if self.requested.is_set():
+            raise CancelledError("SQL の中断が要求されました")
+
+    @contextmanager
+    def watch(self, cancel):
+        with self.lock:
+            self.check()
+            self.handles.add(cancel)
+        try:
+            yield
+        finally:
+            # A handle may only be closed or used for commit after cancel() returns.
+            with self.lock:
+                self.handles.remove(cancel)
+        self.check()
+
+    def interrupt(self):
+        errors = []
+        with self.lock:
+            for cancel in self.handles:
+                try:
+                    cancel()
+                except Exception as exc:
+                    errors.append(str(exc))
+        return errors
 
 
 def identifier(name):
@@ -205,14 +243,23 @@ class ArmClient:
             import requests
             self.transport.session = requests.Session()
         for attempt in range(4):
+            cancel = read_cancel.get() if body is None else None
+            if cancel and cancel.is_set():
+                raise CancelledError()
             token = self.access_token(ARM + "/.default")
+            if cancel and cancel.is_set():
+                raise CancelledError()
             response = self.transport.session.request(
                 "GET" if body is None else "PATCH", url, json=body,
                 headers={"Authorization": "Bearer " + token}, timeout=(10, 60), allow_redirects=False)
             if body is None and response.status_code in (429, 502, 503, 504) and attempt < 3:
                 delay = int(response.headers.get("Retry-After", 2 ** attempt))
                 if delay <= 60:
-                    time.sleep(max(1, delay))
+                    if cancel:
+                        if cancel.wait(max(1, delay)):
+                            raise CancelledError()
+                    else:
+                        time.sleep(max(1, delay))
                     continue
             if not 200 <= response.status_code < 300:
                 raise RuntimeError(f"ARM HTTP {response.status_code} {response.text[:800]}")
@@ -303,7 +350,7 @@ class Azure(ArmClient):
             time.sleep(10)
         raise TimeoutError("Azure の完了状態を確認できませんでした")
 
-    def execute(self, target, spec):
+    def execute(self, target, spec, cancellation=None):
         if spec["action"] == "scale":
             return self.scale(target, spec)
         import pyodbc
@@ -317,13 +364,18 @@ class Azure(ArmClient):
                                     timeout=15, autocommit=False)) as db:
             db.timeout = spec["timeout"]
             c = db.cursor()
-            c.execute("SET XACT_ABORT ON; SET LOCK_TIMEOUT 5000; SET DEADLOCK_PRIORITY LOW; SELECT DB_NAME()")
-            if c.fetchone()[0] != target["name"]:
-                raise ValueError("SQL 接続先 DB が計画と異なります")
-            if spec.get("check"):
-                validate_check(c.execute(spec["check"]))
-            c.execute(spec["sql"])
-            output = results(c)
+            with cancellation.watch(c.cancel) if cancellation else nullcontext():
+                c.execute("SET XACT_ABORT ON; SET LOCK_TIMEOUT 5000; SET DEADLOCK_PRIORITY LOW; SELECT DB_NAME()")
+                if c.fetchone()[0] != target["name"]:
+                    raise ValueError("SQL 接続先 DB が計画と異なります")
+                if cancellation:
+                    cancellation.check()
+                if spec.get("check"):
+                    validate_check(c.execute(spec["check"]))
+                if cancellation:
+                    cancellation.check()
+                c.execute(spec["sql"])
+                output = results(c)
             db.commit()
             return output
 
@@ -391,7 +443,7 @@ class Demo:
                      average=10 + (seed + n + j) % 35, maximum=20 + (seed + n + j) % 35)
                 for n in range(minutes - 1, -1, -1 if minutes <= 60 else -60) for j, m in enumerate(METRICS)]
 
-    def execute(self, target, spec):
+    def execute(self, target, spec, cancellation=None):
         if spec["action"] == "scale":
             with closing(sqlite3.connect(self.catalog)) as db:
                 db.execute("INSERT OR REPLACE INTO sizes VALUES (?,?)", (target["id"], json.dumps(spec["sku"])))
@@ -402,16 +454,19 @@ class Demo:
                              "CREATE INDEX IF NOT EXISTS ix_orders_amount ON orders(amount);"
                              "INSERT OR IGNORE INTO orders VALUES(1,1200),(2,800);")
             db.execute("BEGIN")
-            if spec.get("check"):
-                validate_check(db.execute(spec["check"]))
-            if spec["action"] == "index":
-                row = db.execute("SELECT tbl_name FROM sqlite_master WHERE type='index' AND name=?",
-                                 (spec["index"],)).fetchone()
-                if row != (spec["table"],) or spec["schema"] not in ("dbo", "main"):
-                    raise ValueError("指定インデックスがありません")
-                db.execute("REINDEX " + identifier(spec["index"]))
-                output = []
-            else:
-                output = results(db.execute(spec["sql"]))
+            with cancellation.watch(db.interrupt) if cancellation else nullcontext():
+                if spec.get("check"):
+                    validate_check(db.execute(spec["check"]))
+                if cancellation:
+                    cancellation.check()
+                if spec["action"] == "index":
+                    row = db.execute("SELECT tbl_name FROM sqlite_master WHERE type='index' AND name=?",
+                                     (spec["index"],)).fetchone()
+                    if row != (spec["table"],) or spec["schema"] not in ("dbo", "main"):
+                        raise ValueError("指定インデックスがありません")
+                    db.execute("REINDEX " + identifier(spec["index"]))
+                    output = []
+                else:
+                    output = results(db.execute(spec["sql"]))
             db.commit()
             return output

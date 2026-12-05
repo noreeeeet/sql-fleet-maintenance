@@ -24,6 +24,10 @@ MAX_PARALLEL = 128
 MAX_BATCH = 128
 
 
+class PlanStopped(ValueError):
+    """The operator stopped new work on this plan."""
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
 
@@ -278,11 +282,14 @@ def preflight(api, target, spec):
             check_load(api.metrics(rid, 10), spec["ceiling"])
 
 
-def run_target(directory, api, plan, n, target, spec, halt, journal_lock):
+def run_target(directory, api, plan, n, target, spec, halt, journal_lock, cancellation=None):
     # Each worker owns its journal connection. No SQLite transaction spans network I/O.
     with closing(sqlite3.connect(directory / "jobs.sqlite", timeout=10)) as db:
         if halt.is_set():
             return False
+        if db.execute("SELECT stop FROM plans WHERE id=?", (plan,)).fetchone()[0]:
+            halt.set()
+            raise PlanStopped("未開始分を停止しました")
         try:
             preflight(api, target, spec)
         except BaseException as exc:
@@ -295,9 +302,12 @@ def run_target(directory, api, plan, n, target, spec, halt, journal_lock):
             stopped, expiry = db.execute("SELECT stop,expires FROM plans WHERE id=?", (plan,)).fetchone()
             if halt.is_set():
                 return False
-            if stopped or expiry <= now().isoformat():
+            if stopped:
                 halt.set()
-                raise ValueError("停止指定または期限到達のため後続処理を停止しました")
+                raise PlanStopped("未開始分を停止しました")
+            if expiry <= now().isoformat():
+                halt.set()
+                raise ValueError("計画の期限に到達したため後続処理を停止しました")
             claimed = db.execute("UPDATE tasks SET status='running' WHERE plan=? AND n=? AND status='pending'",
                                  (plan, n))
             if claimed.rowcount != 1:
@@ -305,7 +315,8 @@ def run_target(directory, api, plan, n, target, spec, halt, journal_lock):
                 raise ValueError("対象の実行状態が変わりました")
             audit(db, plan, n, "started", target["id"])
         try:
-            output = encode(api.execute(target, spec))
+            result = api.execute(target, spec, cancellation) if cancellation else api.execute(target, spec)
+            output = encode(result)
             with journal_lock, db:
                 db.execute("UPDATE tasks SET status='done',result=? WHERE plan=? AND n=?", (output, plan, n))
                 audit(db, plan, n, "done")
@@ -319,7 +330,7 @@ def run_target(directory, api, plan, n, target, spec, halt, journal_lock):
         return True
 
 
-def run_batch(directory, api, plan, batch, spec, rows, progress):
+def run_batch(directory, api, plan, batch, spec, rows, progress, cancellation=None):
     remaining = [(row["n"], json.loads(row["target"])) for row in batch]
     limit = min(len(batch), spec.get("parallel", 1))
     finished = sum(row["status"] == "done" for row in rows)
@@ -328,6 +339,7 @@ def run_batch(directory, api, plan, batch, spec, rows, progress):
     journal_lock = Lock()
     active = {}
     busy_groups = set()
+    stopped = None
     with ThreadPoolExecutor(max_workers=limit) as executor:
         try:
             while remaining or active:
@@ -338,7 +350,7 @@ def run_batch(directory, api, plan, batch, spec, rows, progress):
                     key = resource_group_key(target)
                     if key in busy_groups:
                         continue
-                    future = executor.submit(run_target, directory, api, plan, n, target, spec, halt, journal_lock)
+                    future = executor.submit(run_target, directory, api, plan, n, target, spec, halt, journal_lock, cancellation)
                     active[future] = (key, target)
                     busy_groups.add(key)
                     remaining.remove(item)
@@ -348,7 +360,12 @@ def run_batch(directory, api, plan, batch, spec, rows, progress):
                 for future in completed:
                     key, target = active.pop(future)
                     busy_groups.remove(key)
-                    if future.result():
+                    try:
+                        applied = future.result()
+                    except PlanStopped as exc:
+                        stopped = exc
+                        continue
+                    if applied:
                         finished += 1
                         if progress:
                             progress(f"{finished}/{len(rows)} 完了 {target['name']}")
@@ -358,11 +375,15 @@ def run_batch(directory, api, plan, batch, spec, rows, progress):
             # Also prevents workers still in preflight from starting on Ctrl+C.
             # The executor drains admitted operations before releasing the workspace lock.
             halt.set()
+    if stopped:
+        raise stopped
 
 
-def run(db, api, scope, directory, args, progress=None):
+def run(db, api, scope, directory, args, progress=None, cancellation=None):
     with writer(directory):
         p, spec, rows = load(db, args.plan, scope)
+        if p["stop"]:
+            raise PlanStopped("この計画は停止済みです")
         if signature(scope, spec, [json.loads(r["target"]) for r in rows]) != p["digest"]:
             raise ValueError("計画のハッシュが一致しません")
         batch, token = phase(p, spec, rows)
@@ -371,12 +392,13 @@ def run(db, api, scope, directory, args, progress=None):
         uncertain = db.execute("""SELECT t.plan,t.n FROM tasks t JOIN plans p ON p.id=t.plan
             WHERE p.scope=? AND t.status IN ('running','unknown') LIMIT 1""", (scope,)).fetchone()
         if uncertain:
-            raise ValueError(f"実行結果の照合が必要です {uncertain[0]} #{uncertain[1]}")
+            raise ValueError(f"計画 {uncertain[0]} の対象 #{uncertain[1]} は結果未確認です。対象で反映状況を調べ、"
+                             "計画の「対象ごとの状態」から確認結果を記録してください（CLI は resolve）。")
         if spec["action"] != "scale" and isinstance(api, Azure):
             api.check_sql_client()
         with db:
             audit(db, args.plan, None, "approved", token + " " + getattr(api, "account", ""))
-        run_batch(directory, api, args.plan, batch, spec, rows, progress)
+        run_batch(directory, api, args.plan, batch, spec, rows, progress, cancellation)
         if not progress:
             show(db, args.plan, scope, False)
 

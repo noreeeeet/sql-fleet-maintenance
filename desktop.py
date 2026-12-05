@@ -5,17 +5,18 @@ import queue
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 from collections import Counter
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from types import SimpleNamespace
 
 import fleet
-from providers import Azure, Demo, METRICS, browser_subscriptions, cli_subscriptions
+from providers import Azure, Demo, METRICS, SqlCancellation, browser_subscriptions, cli_subscriptions, read_cancel
 
 NAVY = "#172d48"
 TEAL = "#006e70"
@@ -25,8 +26,11 @@ FONT = "Yu Gothic UI"
 RESOURCE_COLUMNS = ("リソース名", "種別", "論理サーバー", "所属プール", "SKU", "容量", "状態")
 ALL_SERVERS = "すべてのサーバー"
 ACTION = {"sql": "SQL・DDL", "index": "インデックス再構築", "scale": "リソース調整"}
-STATE = {"pending":"未実行", "running":"実行中・要確認", "unknown":"要照合", "done":"完了",
+STATE = {"pending":"未実行", "running":"結果未確認", "unknown":"結果未確認", "done":"完了",
          "verified-applied":"適用を確認", "verified-not-applied":"未適用を確認", "verified-partial":"部分適用"}
+EVENT_NAMES = {**STATE, "planned":"計画を作成", "approved":"実行を承認", "started":"実行開始",
+               "cancel-requested":"SQL中断を要求", "cancel-error":"ドライバーの中断応答",
+               "stopped":"未開始分を停止", "preflight-blocked":"実行前チェックで停止"}
 INDEX_STATS = """SELECT s.name AS schema_name, t.name AS table_name, i.name AS index_name,
        p.page_count, p.avg_fragmentation_in_percent
 FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') AS p
@@ -138,6 +142,9 @@ class Console:
         self.by_id = {}
         self.busy = False
         self.active_plan = None
+        self.sql_cancel = None
+        self.activity_panels = []
+        self.activity_text = tk.StringVar()
         self.events = queue.Queue()
         self.status = tk.StringVar(value="準備完了")
         self.context = tk.StringVar()
@@ -191,7 +198,7 @@ class Console:
         inv = ttk.Frame(self.tabs, padding=12)
         hist = ttk.Frame(self.tabs, padding=12)
         self.tabs.add(inv, text="リソース台帳")
-        self.tabs.add(hist, text="実行計画・履歴")
+        self.tabs.add(hist, text="計画と実行結果")
         ttk.Label(inv, textvariable=self.summary, font=(FONT, 14, "bold")).pack(anchor="w", pady=(0, 8))
         filters = ttk.Frame(inv)
         filters.pack(fill="x", pady=(0, 8))
@@ -246,10 +253,11 @@ class Console:
                             if self.resources.identify_region(e.x, e.y) == "cell" and self.resources.identify_row(e.y) else None)
         bar = ttk.Frame(hist)
         bar.pack(side="bottom", fill="x", pady=(8, 0))
-        button(bar, "計画・結果を開く", self.open_selected, True)
+        ttk.Label(hist, text="計画を選んで、実行の承認・対象ごとの結果・中断後の確認を行えます。").pack(anchor="w", pady=(0, 8))
+        button(bar, "選んだ計画を開く", self.open_selected, True)
         button(bar, "履歴を更新", self.history)
-        self.jobs = tree(hist, ["計画 ID","操作","対象","完了","状態","作成日時","有効期限"],
-                         [180,150,65,65,125,135,135])
+        self.jobs = tree(hist, ["操作","先行対象（サーバー / 名前）","総数","完了","状態","作成日時","有効期限","計画 ID"],
+                         [150,230,60,60,155,115,115,165])
         self.jobs.bind("<Double-1>", lambda _: self.open_selected())
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.install(self.scope, self.api, self.api.inventory())
@@ -262,40 +270,155 @@ class Console:
         self.db.close()
         self.root.destroy()
 
-    def start(self, label, work, done, failed=None):
+    def stop_plan(self, plan, parent, interrupt=False):
+        handle = self.sql_cancel if interrupt and self.active_plan == plan else None
+        title = "実行中のSQLも中断" if handle else "未開始分を停止"
+        message = ("未開始分を停止し、この計画で実行中の全SQLに中断を要求しますか？\n"
+                   "完了済みの変更は維持されます。結果未確認の対象は終了後に確認してください。" if handle else
+                   "この計画の未開始分を停止しますか？\n開始済みの処理は完了まで追跡します。")
+        if not messagebox.askyesno(title, message + "\n残作業は新しい計画で実行してください。", parent=parent, default="no"):
+            return
+        with self.db:
+            changed = self.db.execute("""UPDATE plans SET stop=1 WHERE id=? AND stop=0 AND EXISTS
+                (SELECT 1 FROM tasks WHERE plan=? AND status IN ('pending','running'))""", (plan, plan))
+            if changed.rowcount:
+                fleet.audit(self.db, plan, None, "stopped")
+            if handle and handle is self.sql_cancel and not handle.requested.is_set():
+                fleet.audit(self.db, plan, None, "cancel-requested")
+                handle.requested.set()
+                def interrupt_sql():
+                    for error in handle.interrupt():
+                        self.events.put(("cancel-error", plan, error))
+                threading.Thread(target=interrupt_sql, daemon=True).start()
+        if self.active_plan == plan:
+            self.update_activity()
+
+    def update_activity(self):
+        elapsed = int(time.monotonic() - self.started_at)
+        self.next_tick = time.monotonic() + 1
+        detail = ""
+        stopping = False
+        can_stop = True
+        if self.active_plan:
+            plan = self.active_plan
+            counts = dict(self.db.execute("SELECT status, COUNT(*) FROM tasks WHERE plan=? GROUP BY status", (plan,)))
+            stopping = bool(self.db.execute("SELECT stop FROM plans WHERE id=?", (plan,)).fetchone()[0])
+            can_stop = bool(counts.get("pending"))
+            detail = (f"完了 {counts.get('done', 0):,} / 全 {sum(counts.values()):,} 件"
+                      f"　実行中 {counts.get('running', 0):,} 件　未開始 {counts.get('pending', 0):,} 件")
+            if counts.get("unknown"):
+                detail += f"　結果未確認 {counts['unknown']} 件"
+            if self.sql_cancel and self.sql_cancel.requested.is_set():
+                detail += "　SQL中断要求済み・結果を確認中"
+            elif stopping:
+                detail += "　停止受付済み・開始済みの処理を確認中"
+            elif not can_stop and counts.get("running"):
+                detail += "　開始済みの処理の完了待ち"
+        elif self.cancel_read is not None and self.cancel_read.is_set():
+            stopping = True
+            detail = "中止受付済み・通信の終了を待っています"
+        self.activity_text.set(f"{self.operation}　経過 {elapsed // 60}:{elapsed % 60:02d}" + ("\n" + detail if detail else ""))
+        for panel, cancel, interrupt in self.activity_panels:
+            if cancel and panel.winfo_exists():
+                cancel.state(["disabled"] if stopping or not can_stop else ["!disabled"])
+            if interrupt and panel.winfo_exists():
+                interrupt.state(["disabled"] if self.sql_cancel.requested.is_set() else ["!disabled"])
+
+    def activity_panel(self, parent, before):
+        panel = ttk.Frame(parent, padding=(12, 5))
+        panel.pack(before=before, fill="x")
+        cancel = interrupt = None
+        if self.sql_cancel:
+            interrupt = ttk.Button(panel, text="実行中のSQLも中断", command=lambda: self.stop_plan(self.active_plan, parent, True))
+            interrupt.pack(side="right")
+        if self.active_plan:
+            cancel = ttk.Button(panel, text="未開始分を停止", command=lambda: self.stop_plan(self.active_plan, parent))
+        elif self.cancel_read is not None:
+            def cancel_fetch():
+                self.cancel_read.set()
+                self.update_activity()
+            cancel = ttk.Button(panel, text="取得を中止", command=cancel_fetch)
+        if cancel:
+            cancel.pack(side="right")
+        ttk.Label(panel, textvariable=self.activity_text, foreground=TEAL,
+                  font=(FONT, 10, "bold"), wraplength=pixels(parent, 450)).pack(side="left")
+        self.activity_panels.append((panel, cancel, interrupt))
+
+    def start(self, label, work, done, failed=None, *, cancellable_read=False):
         if self.busy:
             raise ValueError("処理の完了をお待ちください")
         self.busy = True
+        self.operation = label
+        self.started_at = time.monotonic()
+        self.cancel_read = threading.Event() if cancellable_read else None
+        cancel_event = self.cancel_read
         self.status.set(label)
         self.spinner.start()
+        containers = [(self.root, self.tabs)]
+        owner = self.root.grab_current()
+        if owner and owner.winfo_toplevel() != self.root:
+            window = owner.winfo_toplevel()
+            containers.append((window, window.winfo_children()[0]))
+        for parent, before in containers:
+            self.activity_panel(parent, before)
+        self.update_activity()
         def worker():
+            context = read_cancel.set(cancel_event)
             try:
                 self.events.put(("done", done, work()))
+            except fleet.PlanStopped:
+                self.events.put(("stopped", failed, None))
             except Exception as exc:
                 self.events.put(("error", failed, str(exc)))
+            finally:
+                read_cancel.reset(context)
         threading.Thread(target=worker, daemon=True).start()
 
     def dispatch(self):
         try:
             while True:
                 kind, callback, data = self.events.get_nowait()
+                if kind == "cancel-error":
+                    with self.db:
+                        fleet.audit(self.db, callback, None, "cancel-error", data)
+                    continue
                 if kind == "progress":
                     self.status.set(data)
                     continue
+                stopped = self.active_plan and self.db.execute("SELECT stop FROM plans WHERE id=?", (self.active_plan,)).fetchone()[0]
+                cancelled = self.cancel_read is not None and self.cancel_read.is_set()
+                sql_interrupted = self.sql_cancel and self.sql_cancel.requested.is_set()
                 self.busy = False
+                for panel, _, _ in self.activity_panels:
+                    if panel.winfo_exists():
+                        panel.destroy()
+                self.activity_panels.clear()
                 self.spinner.stop()
                 self.active_plan = None
-                if kind == "error":
-                    self.status.set("処理を停止しました")
+                self.sql_cancel = None
+                if cancelled:
+                    self.status.set("取得を中止しました")
+                elif kind == "stopped":
+                    self.status.set("未開始分を停止しました")
                     if callback:
                         callback()
-                    messagebox.showerror("処理を停止しました", data, parent=self.root)
+                elif kind == "error":
+                    self.status.set("SQL中断後の結果を確認してください" if sql_interrupted else "処理を停止しました")
+                    if callback:
+                        callback()
+                    if sql_interrupted:
+                        messagebox.showinfo("SQL中断後の結果", "「対象ごとの状態」で結果未確認の行を確認してください。\n\n" + data,
+                                            parent=self.root.grab_current() or self.root)
+                    else:
+                        messagebox.showerror("処理を停止しました", data, parent=self.root.grab_current() or self.root)
                 else:
-                    self.status.set("完了")
+                    self.status.set("停止受付後の処理が終了しました" if stopped else "完了")
                     callback(data)
         except queue.Empty:
             pass
         finally:
+            if self.busy and time.monotonic() >= self.next_tick:
+                self.update_activity()
             self.root.after(100, self.dispatch)
 
     def install(self, scope, api, catalog):
@@ -324,7 +447,7 @@ class Console:
         self.history()
 
     def refresh(self):
-        self.start("台帳を取得しています", self.api.inventory, lambda catalog: self.install(self.scope,self.api,catalog))
+        self.start("台帳を取得しています", self.api.inventory, lambda catalog: self.install(self.scope,self.api,catalog), cancellable_read=True)
 
     def connect(self):
         if self.busy:
@@ -348,7 +471,7 @@ class Console:
                     self.db.execute("INSERT INTO connection VALUES (?,?,?)",(choice.tenant,choice.id,client_id))
                 win.destroy()
                 self.install(*result)
-            self.start(f"{choice.name} の台帳を取得しています", fetch, connected)
+            self.start(f"{choice.name} の台帳を取得しています", fetch, connected, cancellable_read=True)
 
         def choose(choices, credential, client_id):
             if not win.winfo_exists():
@@ -544,7 +667,7 @@ class Console:
                     caption.set(f"{rid.rsplit('/',1)[-1]}   /   過去 {minutes} 分   /   " +
                                 ("区間最大値" if data else "測定値なし"))
                     draw()
-            self.start("負荷データを取得しています",lambda: self.api.metrics(rid,minutes),loaded)
+            self.start("負荷データを取得しています",lambda: self.api.metrics(rid,minutes),loaded, cancellable_read=True)
         button(toolbar,"表示",fetch,True)
         canvas.bind("<Configure>",draw)
         fetch()
@@ -650,14 +773,18 @@ class Console:
         previous = self.jobs.selection()
         clear(self.jobs)
         query = """SELECT p.*, COUNT(*) AS total, SUM(t.status='done') AS done,
-                   SUM(t.status IN ('unknown','running')) AS uncertain
+                   SUM(t.status IN ('unknown','running')) AS uncertain,
+                   SUM(t.status LIKE 'verified-%') AS verified, MAX(CASE WHEN t.n=1 THEN t.target END) AS first_target
                    FROM plans p JOIN tasks t ON t.plan=p.id WHERE p.scope=? GROUP BY p.id ORDER BY p.created DESC"""
         for r in self.db.execute(query,(self.scope,)):
-            status = ("実行中" if self.active_plan == r["id"] else "要照合" if r["uncertain"] else
-                      "停止" if r["stop"] else "完了" if r["done"] == r["total"] else
+            status = ("停止受付済み" if self.active_plan == r["id"] and r["stop"] else
+                      "実行中" if self.active_plan == r["id"] else "結果の確認が必要" if r["uncertain"] else
+                      "確認記録済み・終了" if r["verified"] else "完了" if r["done"] == r["total"] else "停止済み" if r["stop"] else
                       "期限切れ" if r["expires"] <= fleet.now().isoformat() else "承認待ち")
-            self.jobs.insert("","end",iid=r["id"],values=(r["id"],ACTION[json.loads(r["spec"])["action"]],
-                r["total"],r["done"],status,local_time(r["created"]),local_time(r["expires"])))
+            target = json.loads(r["first_target"])
+            self.jobs.insert("","end",iid=r["id"],values=(ACTION[json.loads(r["spec"])["action"]],
+                f"{target['server']} / {target['name']}",r["total"],r["done"],status,
+                local_time(r["created"]),local_time(r["expires"]),r["id"]))
         if previous and self.jobs.exists(previous[0]):
             self.jobs.selection_set(previous[0])
 
@@ -668,6 +795,9 @@ class Console:
 
     def details(self, plan):
         win, body = dialog(self.root, f"計画 {plan}", "1000x680")
+        if self.busy and self.active_plan == plan:
+            self.activity_panel(win, body)
+            self.update_activity()
         p,spec,rows = fleet.load(self.db,plan,self.scope)
         title = tk.StringVar()
         ttk.Label(body,textvariable=title,font=(FONT,15,"bold")).pack(anchor="w")
@@ -679,7 +809,7 @@ class Console:
         notebook = ttk.Notebook(body)
         notebook.pack(fill="both",expand=True)
         tabs = {}
-        for label in ("操作内容","対象と進捗","集約結果","監査履歴"):
+        for label in ("操作内容","対象ごとの状態","実行結果","操作の記録"):
             tabs[label] = ttk.Frame(notebook,padding=7)
             notebook.add(tabs[label],text=label)
         first = json.loads(rows[0]["target"])
@@ -694,8 +824,12 @@ class Console:
                             f"負荷上限   {spec['ceiling']}%    SQL タイムアウト   {spec['timeout']} 秒",
                             "事前条件",spec.get("check") or "指定なし","実行 SQL",spec["sql"]]
         text_box(tabs["操作内容"],"\n\n".join(description),readonly=True)
-        targets = tree(tabs["対象と進捗"],["順番","状態","リソース ID","エラー"],[60,135,560,360])
-        result_frame = tabs["集約結果"]
+        target_tab = tabs["対象ごとの状態"]
+        verify_bar = ttk.Frame(target_tab)
+        guidance = tk.StringVar()
+        ttk.Label(verify_bar, textvariable=guidance, wraplength=pixels(win, 600)).pack(side="left")
+        targets = tree(target_tab,["順番","状態","リソース ID","エラー"],[60,135,560,360])
+        result_frame = tabs["実行結果"]
         result_bar = ttk.Frame(result_frame)
         result_bar.pack(fill="x")
         output_page = tk.IntVar(value=1)
@@ -708,7 +842,7 @@ class Console:
         ttk.Label(result_bar,textvariable=pager).pack(side="left",padx=8)
         out = tree(result_frame,["DB / リソース","結果セット","行","結果"],[190,85,55,280])
         out.bind("<Double-1>", lambda _: self.inspect_result(out))
-        events = tree(tabs["監査履歴"],["日時","端末ユーザー","順番","操作","詳細"],[145,135,60,140,470])
+        events = tree(tabs["操作の記録"],["日時","端末ユーザー","順番","操作","詳細"],[145,135,60,140,470])
         def render_results():
             clear(out)
             start = (output_page.get()-1)*200
@@ -763,18 +897,36 @@ class Console:
             counts = Counter(r["status"] for r in rows)
             title.set(f"{ACTION[spec['action']]}   /   {counts['done']:,} 件完了 ・ 全 {len(rows):,} 件")
             batch,token = fleet.phase(p,spec,rows)
+            active = self.active_plan == plan
+            uncertain = [str(r["n"]) for r in rows if r["status"] in ("unknown", "running")]
             footer.set("実行中   " + self.status.get() if self.active_plan == plan else
+                       "実行結果が未確認です。「対象ごとの状態」で該当する行を確認してください。" if uncertain else
                        f"次の承認範囲   {batch[0]['n']} ～ {batch[-1]['n']} 件目の未実行 {len(batch)} 件" if token else
                        "   ".join(f"{STATE.get(k,k)} {v} 件" for k,v in counts.items())+
                        ("   /   停止済み" if p["stop"] else ""))
             approve.state(["!disabled"] if token and not self.busy else ["disabled"])
+            stop_button.state(["!disabled"] if token and not self.busy else ["disabled"])
+            previous = targets.selection()
             clear(targets)
             for r in rows:
-                targets.insert("","end",iid=str(r["n"]),values=(r["n"],STATE.get(r["status"],r["status"]),
+                state = "実行中" if active and r["status"] == "running" else STATE.get(r["status"],r["status"])
+                targets.insert("","end",iid=str(r["n"]),values=(r["n"],state,
                               json.loads(r["target"])["id"],r["error"] or ""))
+            if uncertain and not active:
+                guidance.set(f"結果未確認 {len(uncertain)} 件。対象のDBやAzureで反映状況を調べてから、確認結果を記録してください。")
+                verify_bar.pack(before=targets.master, fill="x", pady=(0,6))
+                item = previous[0] if previous and previous[0] in uncertain else uncertain[0]
+                targets.selection_set(item)
+                targets.see(item)
+                notebook.select(target_tab)
+            else:
+                verify_bar.pack_forget()
+                if previous and targets.exists(previous[0]):
+                    targets.selection_set(previous)
             clear(events)
             for r in self.db.execute("SELECT * FROM events WHERE plan=? ORDER BY rowid DESC",(plan,)):
-                events.insert("","end",values=(local_time(r["time"]),r["operator"],r["n"] or "",r["event"],r["detail"]))
+                events.insert("","end",values=(local_time(r["time"]),r["operator"],r["n"] or "",
+                                              EVENT_NAMES.get(r["event"],r["event"]),r["detail"]))
             render_results()
             self.history()
         def execute():
@@ -799,49 +951,79 @@ class Console:
             if not messagebox.askyesno("先行・バッチ実行の承認",msg,parent=win,default="no"):
                 return
             scope,api = self.scope,self.api
+            cancellation = SqlCancellation() if s["action"] in ("sql","index") else None
             def work():
                 with closing(fleet.store(self.directory)) as worker_db:
                     args = SimpleNamespace(plan=plan,approve=token)
                     fleet.run(worker_db,api,scope,self.directory,args,
-                              lambda msg:self.events.put(("progress",None,msg)))
+                              lambda msg:self.events.put(("progress",None,msg)), cancellation)
             self.active_plan = plan
-            self.start("実行中",work,lambda _: refresh(),refresh)
+            self.sql_cancel = cancellation
+            self.start(f"{ACTION[s['action']]} を実行中（今回 {len(batch):,} 件）",work,lambda _: refresh(),refresh)
             refresh()
         def stop():
-            if messagebox.askyesno("後続を停止", "この計画の未開始分を停止しますか？ 開始済みの処理は完了を待ちます。",
-                                   parent=win,default="no"):
-                with self.db:
-                    self.db.execute("UPDATE plans SET stop=1 WHERE id=?",(plan,))
-                    fleet.audit(self.db,plan,None,"stopped")
-                refresh()
+            self.stop_plan(plan, win)
+            refresh()
         def export(csv_format):
+            if self.busy:
+                raise ValueError("実行中の処理が完了してから保存してください")
             filename = filedialog.asksaveasfilename(parent=win,initialfile=plan+(".csv" if csv_format else ".jsonl"),
                                                     confirmoverwrite=False)
             if filename:
                 args = SimpleNamespace(plan=plan,csv=csv_format,out=Path(filename))
-                fleet.export(self.db,args,self.scope)
-                self.status.set("結果を保存しました   "+filename)
+                scope = self.scope
+                def write():
+                    with closing(fleet.store(self.directory)) as db:
+                        fleet.export(db,args,scope)
+                self.start("実行結果をファイルに保存中",write,lambda _: self.status.set("結果を保存しました   "+filename))
         def reconcile():
             selection = targets.selection()
-            if not selection:
-                notebook.select(tabs["対象と進捗"])
-                raise ValueError("「対象と進捗」で照合対象の行を選択してください")
+            if not selection or self.busy:
+                return
             n = int(selection[0])
-            if self.active_plan or self.busy:
-                raise ValueError("処理が完了してから照合してください")
-            observed = simpledialog.askstring("適用状況の照合",
-                f"対象 {n} の実態を確認し、applied / not-applied / partial のいずれかを入力してください。",parent=win)
-            if observed is None:
+            row = self.db.execute("SELECT target,status FROM tasks WHERE plan=? AND n=?", (plan,n)).fetchone()
+            if row["status"] not in ("running","unknown"):
+                refresh()
                 return
-            note = simpledialog.askstring("照合根拠","確認した内容を記録してください。この計画は終了します。",parent=win)
-            if note is None:
-                return
-            fleet.resolve(self.db,self.directory,plan,n,observed,note)
-            refresh()
-        approve = button(bar,"次の範囲を承認",execute,True)
-        button(bar,"後続を停止",stop)
+            target = json.loads(row["target"])
+            form, panel = dialog(win, "中断した処理の確認結果", "730x510")
+            ttk.Label(panel,text=f"確認対象   {target['server']} / {target['name']}",font=(FONT,13,"bold")).pack(anchor="w")
+            ttk.Label(panel,text=target["id"],wraplength=pixels(form,650)).pack(anchor="w")
+            example = {"scale":"Azureで現在のSKU・容量を確認します。", "index":"作業ログや監視記録で再構築の完了を確認します。",
+                       "sql":"例えば列追加なら、対象DBで列名・型が計画どおりか確認します。"}[spec["action"]]
+            ttk.Label(panel,text="通信切断などでツールが完了を確認できなかった対象です。" + example,
+                      wraplength=pixels(form,650)).pack(anchor="w",pady=8)
+            observed = tk.StringVar(form)
+            for value, label in (("applied","すべて適用された"),("not-applied","適用されていない"),("partial","一部だけ適用された")):
+                ttk.Radiobutton(panel,text=label,variable=observed,value=value).pack(anchor="w")
+            ttk.Label(panel,text="確認した内容・根拠").pack(anchor="w",pady=(8,0))
+            note = tk.StringVar(form)
+            ttk.Entry(panel,textvariable=note).pack(fill="x")
+            ttk.Label(panel,text="ここで保存するのは確認の記録です。保存するとこの計画は終了します。残作業は新しい計画で実行してください。"
+                      "判断できない場合は、閉じて後から記録できます。",wraplength=pixels(form,650)).pack(anchor="w",pady=8)
+            def close_form():
+                form.destroy()
+                win.grab_set()
+            def record_result():
+                fleet.resolve(self.db,self.directory,plan,n,observed.get(),note.get())
+                close_form()
+                refresh()
+            buttons = ttk.Frame(panel)
+            buttons.pack(fill="x")
+            save = button(buttons,"確認結果を保存",record_result,True)
+            save.state(["disabled"])
+            def validate(*_):
+                save.state(["!disabled"] if observed.get() and note.get().strip() else ["disabled"])
+            observed.trace_add("write",validate)
+            note.trace_add("write",validate)
+            button(buttons,"閉じる",close_form)
+            form.protocol("WM_DELETE_WINDOW",close_form)
+        approve = button(bar,"内容を確認して実行",execute,True)
+        stop_button = button(bar,"未開始分を停止",stop)
         button(bar,"更新",refresh)
-        button(bar,"照合を記録",reconcile)
+        verify = button(verify_bar,"確認結果を記録",reconcile)
+        targets.bind("<<TreeviewSelect>>", lambda _: verify.state(["!disabled"] if targets.selection()
+                     and targets.set(targets.selection()[0],1) == "結果未確認" and not self.busy else ["disabled"]))
         button(bar,"CSV 保存",lambda:export(True))
         button(bar,"JSONL 保存",lambda:export(False))
         refresh()

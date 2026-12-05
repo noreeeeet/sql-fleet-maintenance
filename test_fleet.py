@@ -89,6 +89,40 @@ class SignInTests(unittest.TestCase):
             providers.browser_subscriptions(self.sub,"bad id")
 
 
+class AzureSqlCancelTests(unittest.TestCase):
+    def test_cancel_uses_active_cursor_and_prevents_commit(self):
+        from concurrent.futures import CancelledError, ThreadPoolExecutor
+        api = providers.Azure("tenant/sub", None, credential=Mock())
+        handle = providers.SqlCancellation()
+        running = threading.Event()
+        release = threading.Event()
+        with patch("pyodbc.connect") as connect, patch.object(api,"access_token",return_value="token"):
+            db = connect.return_value
+            cursor = db.cursor.return_value
+            cursor.fetchone.return_value = ("orders",)
+            cursor.description = None
+            cursor.rowcount = 1
+            cursor.nextset.return_value = False
+            def execute(sql):
+                if sql == "UPDATE orders SET amount=1":
+                    running.set()
+                    self.assertTrue(release.wait(5))
+            cursor.execute.side_effect = execute
+            cursor.cancel.side_effect = release.set
+            with ThreadPoolExecutor(1) as workers:
+                future = workers.submit(api.execute, {"server":"test","name":"orders"},
+                                        {"action":"sql","sql":"UPDATE orders SET amount=1","timeout":30}, handle)
+                self.assertTrue(running.wait(5))
+                handle.requested.set()
+                self.assertEqual([], handle.interrupt())
+                with self.assertRaises(CancelledError):
+                    future.result(timeout=5)
+            cursor.cancel.assert_called_once()
+            db.commit.assert_not_called()
+            db.close.assert_called_once()
+            self.assertFalse(handle.handles)
+
+
 class AzureMetricsTests(unittest.TestCase):
     def test_timespan_uses_utc_seconds_for_graph_and_preflight(self):
         api = providers.Azure("tenant/sub", None, credential=Mock())
@@ -170,7 +204,7 @@ class FleetTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             self.run_phase(bad)
         self.assertEqual(["unknown","pending","pending"],self.statuses(bad))
-        with self.assertRaisesRegex(ValueError,"照合"):
+        with self.assertRaisesRegex(ValueError,"結果未確認"):
             self.run_phase(plan)
         fleet.resolve(self.db,self.directory,bad,1,"not-applied","確認済み")
         self.assertIsNone(self.token(bad))
@@ -182,7 +216,7 @@ class FleetTests(unittest.TestCase):
             self.db.execute("UPDATE tasks SET status='running' WHERE n=1 AND plan=?",(plan,))
         self.assertIsNone(self.token(plan))
         another = self.plan()
-        with self.assertRaisesRegex(ValueError,"照合"):
+        with self.assertRaisesRegex(ValueError,"結果未確認"):
             self.run_phase(another)
 
     def test_preflight_blocks_high_missing_stale_and_changed(self):

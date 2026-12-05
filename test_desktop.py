@@ -1,5 +1,7 @@
 """Exercise the desktop workflow against a separate local demo store."""
 import tempfile
+import sqlite3
+import threading
 import time
 import tkinter as tk
 import unittest
@@ -7,6 +9,7 @@ from pathlib import Path
 from tkinter import ttk
 from unittest.mock import patch
 
+import fleet
 from desktop import Console, create_root, pixels
 from providers import Subscription
 
@@ -28,6 +31,76 @@ def close_test_window(root):
 
 
 class DesktopTest(unittest.TestCase):
+    def test_cancel_fetch_discards_late_response(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = create_root()
+            root.withdraw()
+            app = Console(root, Path(tmp))
+            release = threading.Event()
+            received = []
+            try:
+                app.start("台帳を取得しています", lambda: release.wait(5), received.append, cancellable_read=True)
+                press(root, "取得を中止")
+                self.assertIn("中止受付済み", app.activity_text.get())
+                release.set()
+                self.wait_for(root, lambda: not app.busy)
+                self.assertFalse(received)
+                self.assertFalse(app.activity_panels)
+                self.assertIn("中止", app.status.get())
+            finally:
+                release.set()
+                app.db.close()
+                close_test_window(root)
+
+    def wait_for(self, root, predicate):
+        deadline = time.monotonic() + 10
+        while not predicate() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(.01)
+        self.assertTrue(predicate())
+
+    def test_interrupt_running_sql_then_record_observed_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = create_root()
+            root.withdraw()
+            app = Console(root, Path(tmp))
+            try:
+                args = fleet.parser().parse_args(["plan","sql"])
+                first, second = app.catalog[1:3]
+                args.id = [first["id"], second["id"]]
+                args.sql_text = ("UPDATE orders SET amount = (WITH RECURSIVE seq(x) AS "
+                                 "(VALUES(1) UNION ALL SELECT x+1 FROM seq WHERE x<20000000) SELECT SUM(x) FROM seq)")
+                plan = fleet.create(app.db,app.api,app.scope,args,app.catalog)
+                app.details(plan)
+                win = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+                with patch("desktop.messagebox.askyesno",return_value=True), patch("desktop.messagebox.showinfo"):
+                    press(win,"内容を確認して実行")
+                    self.wait_for(root, lambda: bool(app.sql_cancel and app.sql_cancel.handles))
+                    app.update_activity()
+                    self.assertIn("実行中 1 件", app.activity_text.get())
+                    press(win,"実行中のSQLも中断")
+                    self.wait_for(root, lambda: not app.busy)
+                rows = fleet.load(app.db,plan,app.scope)[2]
+                self.assertEqual(["unknown","pending"], [r["status"] for r in rows])
+                with sqlite3.connect(app.api.directory / (first["uid"] + ".sqlite")) as db:
+                    self.assertEqual(2000, db.execute("SELECT sum(amount) FROM orders").fetchone()[0])
+                db.close()
+                root.update()
+                press(win,"確認結果を記録")
+                form = next(w for w in win.winfo_children() if isinstance(w,tk.Toplevel))
+                save = next(w for w in widgets(form) if isinstance(w,ttk.Button) and w["text"]=="確認結果を保存")
+                self.assertTrue(save.instate(["disabled"]))
+                next(w for w in widgets(form) if isinstance(w,ttk.Radiobutton) and w["text"]=="適用されていない").invoke()
+                next(w for w in widgets(form) if isinstance(w,ttk.Entry)).insert(0, "注文金額の合計が変更前と一致")
+                save.invoke()
+                p,_,rows = fleet.load(app.db,plan,app.scope)
+                self.assertEqual(1,p["stop"])
+                self.assertEqual(["verified-not-applied","pending"], [r["status"] for r in rows])
+                self.assertIn("確認記録済み", app.jobs.set(plan,4))
+            finally:
+                app.db.close()
+                close_test_window(root)
+
     def test_inventory_sort_and_server_filter_keep_only_visible_targets(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = create_root()
@@ -141,7 +214,7 @@ class DesktopTest(unittest.TestCase):
                 press(win, "計画を保存して確認")
                 details = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
                 with patch("desktop.messagebox.askyesno", return_value=False) as confirm:
-                    press(details, "次の範囲を承認")
+                    press(details, "内容を確認して実行")
                     msg = confirm.call_args.args[1]
                     self.assertIn(pool["id"], msg)
                     self.assertIn("2 → 4", msg)
@@ -173,7 +246,7 @@ class DesktopTest(unittest.TestCase):
             root.report_callback_exception = lambda _, exc, tb: errors.append(str(exc))
             try:
                 # Run the normal discovery and connection callbacks synchronously in the test.
-                with patch.object(app,"start",side_effect=lambda label,work,done: done(work())), \
+                with patch.object(app,"start",side_effect=lambda label,work,done,**kwargs: done(work())), \
                      patch("desktop.cli_subscriptions") as discover, patch("desktop.Azure") as azure:
                     azure.return_value.inventory.return_value = []
                     discover.return_value = [first, second]
@@ -226,7 +299,7 @@ class DesktopTest(unittest.TestCase):
                 self.assertFalse(errors,errors)
             with patch("desktop.messagebox.askyesno",return_value=True):
                 for expected in (1,3):
-                    press(details,"次の範囲を承認")
+                    press(details,"内容を確認して実行")
                     wait()
                     self.assertEqual(expected,app.db.execute("SELECT COUNT(*) FROM tasks WHERE status='done'").fetchone()[0])
             result = next(w for w in widgets(details) if isinstance(w,ttk.Treeview)
