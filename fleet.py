@@ -379,6 +379,11 @@ def run_batch(directory, api, plan, batch, spec, rows, progress, cancellation=No
         raise stopped
 
 
+def unconfirmed_task(db, scope):
+    return db.execute("""SELECT t.plan,t.n FROM tasks t JOIN plans p ON p.id=t.plan
+        WHERE p.scope=? AND t.status IN ('running','unknown') ORDER BY p.created,t.n LIMIT 1""", (scope,)).fetchone()
+
+
 def run(db, api, scope, directory, args, progress=None, cancellation=None):
     with writer(directory):
         p, spec, rows = load(db, args.plan, scope)
@@ -389,8 +394,7 @@ def run(db, api, scope, directory, args, progress=None, cancellation=None):
         batch, token = phase(p, spec, rows)
         if not batch or args.approve != token:
             raise ValueError("開始できません。show で状態、期限、承認文字列を確認してください")
-        uncertain = db.execute("""SELECT t.plan,t.n FROM tasks t JOIN plans p ON p.id=t.plan
-            WHERE p.scope=? AND t.status IN ('running','unknown') LIMIT 1""", (scope,)).fetchone()
+        uncertain = unconfirmed_task(db, scope)
         if uncertain:
             raise ValueError(f"計画 {uncertain[0]} の対象 #{uncertain[1]} は結果未確認です。対象で反映状況を調べ、"
                              "計画の「対象ごとの状態」から確認結果を記録してください（CLI は resolve）。")

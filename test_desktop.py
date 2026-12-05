@@ -31,6 +31,86 @@ def close_test_window(root):
 
 
 class DesktopTest(unittest.TestCase):
+    def test_detail_controls_follow_blockers_expiry_and_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = create_root()
+            root.withdraw()
+            app = Console(root, Path(tmp))
+            try:
+                args = fleet.parser().parse_args(["plan","sql"])
+                args.id = [app.catalog[1]["id"]]
+                args.sql_text = "SELECT 1"
+                plan, other = [fleet.create(app.db,app.api,app.scope,args,app.catalog) for _ in range(2)]
+                app.details(plan)
+                win = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+                buttons = {w["text"]: w for w in widgets(win) if isinstance(w,ttk.Button)}
+                run = buttons["内容を確認して実行"]
+                tabs = next(w for w in widgets(win) if isinstance(w,ttk.Notebook))
+                self.assertFalse(run.instate(["disabled"]))
+                self.assertEqual("disabled",str(tabs.tab(2,"state")))
+                self.assertTrue(buttons["前へ"].instate(["disabled"]))
+                with sqlite3.connect(app.directory / "jobs.sqlite") as db:
+                    db.execute("UPDATE tasks SET status='unknown' WHERE plan=?", (other,))
+                    db.commit()
+                    self.wait_for(root, lambda: run.instate(["disabled"]))
+                    self.assertTrue(any(other in w["text"] for w in widgets(win) if isinstance(w,ttk.Label)))
+                    db.execute("UPDATE tasks SET status='verified-not-applied' WHERE plan=?", (other,))
+                    db.commit()
+                    self.wait_for(root, lambda: not run.instate(["disabled"]))
+                    from datetime import timedelta
+                    db.execute("UPDATE plans SET expires=? WHERE id=?", ((fleet.now()+timedelta(seconds=1)).isoformat(),plan))
+                    db.commit()
+                    self.wait_for(root, lambda: run.instate(["disabled"]))
+                    self.assertTrue(any("有効期限" in w["text"] for w in widgets(win) if isinstance(w,ttk.Label)))
+                    db.execute("UPDATE tasks SET status='done', result='[]' WHERE plan=?", (plan,))
+                    db.commit()
+                    self.wait_for(root, lambda: str(tabs.tab(2,"state"))=="normal")
+                db.close()
+                self.assertTrue(run.instate(["disabled"]))
+                self.assertFalse(buttons["CSV 保存"].instate(["disabled"]))
+            finally:
+                app.db.close()
+                close_test_window(root)
+
+    def test_inventory_and_editor_explain_inactive_actions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = create_root()
+            root.withdraw()
+            app = Console(root, Path(tmp))
+            try:
+                self.assertTrue(app.open_button.instate(["disabled"]))
+                self.assertTrue(app.graph_button.instate(["disabled"]))
+                style = ttk.Style(root)
+                self.assertNotEqual(style.lookup("Accent.TButton","background",("disabled","active")),
+                                    style.lookup("Accent.TButton","background",("active",)))
+                self.assertNotEqual(style.lookup("TNotebook.Tab","background",("disabled","active")),
+                                    style.lookup("TNotebook.Tab","background",("active",)))
+                app.resources.selection_set(app.catalog[3]["id"])
+                root.update()
+                self.assertFalse(app.graph_button.instate(["disabled"]))
+                app.add_targets()
+                app.editor()
+                win = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+                tabs = next(w for w in widgets(win) if isinstance(w,ttk.Notebook))
+                save = next(w for w in widgets(win) if isinstance(w,ttk.Button) and w["text"]=="計画を保存して確認")
+                tabs.select(2)
+                root.update()
+                self.assertTrue(save.instate(["disabled"]))
+                self.assertTrue(any("現在と同じ設定" in w["text"] for w in widgets(win) if isinstance(w,ttk.Label)))
+                tabs.select(0)
+                root.update()
+                self.assertFalse(save.instate(["disabled"]))
+                sql = next(w for w in widgets(win) if isinstance(w,tk.Text))
+                sql.delete("1.0","end")
+                root.update()
+                self.assertTrue(save.instate(["disabled"]))
+                sql.insert("1.0","SELECT 1")
+                root.update()
+                self.assertFalse(save.instate(["disabled"]))
+            finally:
+                app.db.close()
+                close_test_window(root)
+
     def test_cancel_fetch_discards_late_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = create_root()

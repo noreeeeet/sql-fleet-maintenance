@@ -16,7 +16,7 @@ from tkinter.scrolledtext import ScrolledText
 from types import SimpleNamespace
 
 import fleet
-from providers import Azure, Demo, METRICS, SqlCancellation, browser_subscriptions, cli_subscriptions, read_cancel
+from providers import Azure, Demo, METRICS, SqlCancellation, azure_id, browser_subscriptions, cli_subscriptions, read_cancel
 
 NAVY = "#172d48"
 TEAL = "#006e70"
@@ -85,6 +85,20 @@ def clear(view):
     view.delete(*view.get_children())
 
 
+def enable(widget, allowed):
+    widget.state(["!disabled"] if allowed else ["disabled"])
+
+
+def watch_values(widget, variables, update):
+    traces = [(var, var.trace_add("write", lambda *_: update())) for var in variables]
+    def disconnect(event):
+        if event.widget == widget:
+            for var, trace in traces:
+                var.trace_remove("write", trace)
+    widget.bind("<Destroy>", disconnect, add="+")
+    update()
+
+
 def button(bar, text, command, primary=False):
     b = ttk.Button(bar, text=text, command=command, style="Accent.TButton" if primary else "TButton")
     b.pack(side="left", padx=(0, 6), pady=3)
@@ -140,7 +154,7 @@ class Console:
         self.api = Demo("demo", directory)
         self.catalog = []
         self.by_id = {}
-        self.busy = False
+        self.busy_flag = tk.BooleanVar(value=False)
         self.active_plan = None
         self.sql_cancel = None
         self.activity_panels = []
@@ -167,7 +181,11 @@ class Console:
         style.configure(".", font=(FONT, 10), background=BG, foreground=NAVY)
         style.configure("TButton", padding=(10, 5))
         style.configure("Accent.TButton", background=TEAL, foreground="white")
-        style.map("Accent.TButton", background=[("active", "#00585b")], foreground=[("active","white")])
+        muted_bg, muted_text = "#e6e9ec", "#596570"
+        style.map("TButton", background=[("disabled", muted_bg), ("active", "#dbe7eb")],
+                  foreground=[("disabled", muted_text)])
+        style.map("Accent.TButton", background=[("disabled", muted_bg), ("active", "#00585b")],
+                  foreground=[("disabled", muted_text), ("active","white")])
         style.configure("Treeview", background="white", fieldbackground="white", rowheight=pixels(root, 29))
         style.configure("Treeview.Heading", font=(FONT, 10, "bold"), padding=(5,5))
         style.map("Treeview", background=[("selected", "#cce5e8")], foreground=[("selected", NAVY)])
@@ -178,14 +196,15 @@ class Console:
         style.map("TNotebook.Tab",
                   padding=[("selected", selected_padding), ("!selected", tab_padding)],
                   expand=[("selected", (0, pixels(root, 3), 0, 0))],
-                  background=[("selected", TEAL), ("active", "#d7e6e9"), ("!selected", "#e6ecef")],
-                  foreground=[("selected", "white"), ("!selected", NAVY)],
+                  background=[("disabled", "#f1f2f3"), ("selected", TEAL), ("active", "#d7e6e9"), ("!selected", "#e6ecef")],
+                  foreground=[("disabled", muted_text), ("selected", "white"), ("!selected", NAVY)],
                   font=[("selected", (FONT, 10, "bold")), ("!selected", (FONT, 10))])
         head = tk.Frame(root, bg=NAVY, padx=20, pady=11)
         head.pack(fill="x")
         tk.Label(head, text="Azure SQL メンテナンス", font=(FONT, 18, "bold"),
                  bg=NAVY, fg="white").pack(side="left")
-        ttk.Button(head, text="接続先を変更", command=self.connect).pack(side="right")
+        self.connect_button = ttk.Button(head, text="接続先を変更", command=self.connect)
+        self.connect_button.pack(side="right")
         tk.Label(head, textvariable=self.context, bg=NAVY, fg="#cae5e9",
                  padx=12, font=(FONT, 10)).pack(side="right")
         foot = ttk.Frame(root, padding=(16, 6))
@@ -208,7 +227,8 @@ class Console:
         self.server_filter = ttk.Combobox(servers, state="readonly", width=32)
         self.server_filter.pack(side="left", padx=(4, 12))
         self.server_filter.bind("<<ComboboxSelected>>", lambda _: self.filter())
-        ttk.Button(servers, text="再取得", command=self.refresh).pack(side="right")
+        self.reload_button = ttk.Button(servers, text="再取得", command=self.refresh)
+        self.reload_button.pack(side="right")
         ttk.Label(filters, text="検索").pack(side="left")
         ttk.Entry(filters, textvariable=self.search, width=24).pack(side="left", padx=(4,12))
         ttk.Combobox(filters, state="readonly", width=12, textvariable=self.kind,
@@ -232,9 +252,9 @@ class Console:
         left_bar, right_bar = ttk.Frame(left), ttk.Frame(right)
         for bar in (left_bar, right_bar):
             bar.pack(side="bottom", fill="x", pady=(4, 0))
-        button(left_bar, "表示中を全選択", lambda: self.resources.selection_set(self.resources.get_children()))
+        self.select_all = button(left_bar, "表示中を全選択", lambda: self.resources.selection_set(self.resources.get_children()))
         self.add_button = button(left_bar, "対象に追加 →", self.add_targets, True)
-        button(left_bar, "負荷グラフ", self.metrics)
+        self.graph_button = button(left_bar, "負荷グラフ", self.metrics)
         self.remove_button = button(right_bar, "← 対象から外す", self.remove_targets)
         self.plan_button = button(right_bar, "計画を作成", self.editor, True)
         self.resources = tree(left, RESOURCE_COLUMNS, [185,105,120,125,110,95,80], True)
@@ -245,23 +265,38 @@ class Console:
             ["!disabled"] if self.targets.selection() else ["disabled"]))
         self.remove_button.state(["disabled"])
         self.targets.bind("<Double-1>", lambda e: self.metrics(self.targets)
-                          if self.targets.identify_region(e.x, e.y) == "cell" and self.targets.identify_row(e.y) else None)
+                          if len(self.targets.selection()) == 1 and self.targets.identify_row(e.y) else None)
         for column in range(len(RESOURCE_COLUMNS)):
             self.resources.heading(column, command=lambda c=column: self.sort_resources(c))
         self.resources.bind("<<TreeviewSelect>>", lambda _: self.selection_count())
         self.resources.bind("<Double-1>", lambda e: self.metrics()
-                            if self.resources.identify_region(e.x, e.y) == "cell" and self.resources.identify_row(e.y) else None)
+                            if len(self.resources.selection()) == 1 and self.resources.identify_row(e.y) else None)
         bar = ttk.Frame(hist)
         bar.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Label(hist, text="計画を選んで、実行の承認・対象ごとの結果・中断後の確認を行えます。").pack(anchor="w", pady=(0, 8))
-        button(bar, "選んだ計画を開く", self.open_selected, True)
+        self.history_hint = tk.StringVar()
+        ttk.Label(hist, textvariable=self.history_hint).pack(anchor="w", pady=(0, 8))
+        self.open_button = button(bar, "選んだ計画を開く", self.open_selected, True)
         button(bar, "履歴を更新", self.history)
         self.jobs = tree(hist, ["操作","先行対象（サーバー / 名前）","総数","完了","状態","作成日時","有効期限","計画 ID"],
                          [150,230,60,60,155,115,115,165])
-        self.jobs.bind("<Double-1>", lambda _: self.open_selected())
+        self.jobs.bind("<<TreeviewSelect>>", lambda _: enable(self.open_button, self.jobs.selection()))
+        self.jobs.bind("<Double-1>", lambda e: self.open_selected() if self.jobs.identify_row(e.y) else None)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.install(self.scope, self.api, self.api.inventory())
+        def main_actions():
+            enable(self.connect_button, not self.busy)
+            enable(self.reload_button, not self.busy)
+            self.selection_count()
+            self.update_targets()
+        self.watch_busy(root, main_actions)
         root.after(100, self.dispatch)
+
+    @property
+    def busy(self):
+        return self.busy_flag.get()
+
+    def watch_busy(self, widget, update):
+        watch_values(widget, (self.busy_flag,), update)
 
     def close(self):
         if self.busy:
@@ -322,7 +357,7 @@ class Console:
             if cancel and panel.winfo_exists():
                 cancel.state(["disabled"] if stopping or not can_stop else ["!disabled"])
             if interrupt and panel.winfo_exists():
-                interrupt.state(["disabled"] if self.sql_cancel.requested.is_set() else ["!disabled"])
+                enable(interrupt, counts.get("running") and not self.sql_cancel.requested.is_set())
 
     def activity_panel(self, parent, before):
         panel = ttk.Frame(parent, padding=(12, 5))
@@ -347,7 +382,7 @@ class Console:
     def start(self, label, work, done, failed=None, *, cancellable_read=False):
         if self.busy:
             raise ValueError("処理の完了をお待ちください")
-        self.busy = True
+        self.busy_flag.set(True)
         self.operation = label
         self.started_at = time.monotonic()
         self.cancel_read = threading.Event() if cancellable_read else None
@@ -388,7 +423,6 @@ class Console:
                 stopped = self.active_plan and self.db.execute("SELECT stop FROM plans WHERE id=?", (self.active_plan,)).fetchone()[0]
                 cancelled = self.cancel_read is not None and self.cancel_read.is_set()
                 sql_interrupted = self.sql_cancel and self.sql_cancel.requested.is_set()
-                self.busy = False
                 for panel, _, _ in self.activity_panels:
                     if panel.winfo_exists():
                         panel.destroy()
@@ -396,6 +430,7 @@ class Console:
                 self.spinner.stop()
                 self.active_plan = None
                 self.sql_cancel = None
+                self.busy_flag.set(False)
                 if cancelled:
                     self.status.set("取得を中止しました")
                 elif kind == "stopped":
@@ -492,9 +527,11 @@ class Console:
                 if view.selection() and not self.busy:
                     connect_to(choices[int(view.selection()[0])],credential,client_id)
             accept = button(actions,"この接続先を開く",select,True)
-            accept.state(["disabled"])
-            view.bind("<<TreeviewSelect>>",lambda _: accept.state(["!disabled"] if view.selection() else ["disabled"]))
-            view.bind("<Double-1>",lambda _: select())
+            def update_choice(*_):
+                enable(accept, view.selection() and not self.busy)
+            self.watch_busy(accept, update_choice)
+            view.bind("<<TreeviewSelect>>",update_choice)
+            view.bind("<Double-1>",lambda e: select() if view.identify_row(e.y) else None)
             button(actions,"キャンセル",win.destroy)
 
         def discover(method):
@@ -520,9 +557,9 @@ class Console:
         ttk.Label(body,text="Azure CLI でサインインすると、アクセスできる接続先を自動取得します。").pack(anchor="w")
         actions = ttk.Frame(body)
         actions.pack(fill="x",pady=8)
-        button(actions,"Azure にログイン",lambda: discover("login"),True)
-        button(actions,"Azure CLI のログインを使用",lambda: discover("cached"))
-        button(actions,"デモ環境",demo)
+        login = button(actions,"Azure にログイン",lambda: discover("login"),True)
+        cached = button(actions,"Azure CLI のログインを使用",lambda: discover("cached"))
+        demo_button = button(actions,"デモ環境",demo)
         ttk.Separator(body).pack(fill="x",pady=10)
         ttk.Label(body,text="組織の登録済みアプリで接続",font=(FONT,11,"bold")).pack(anchor="w")
         for label, var in (("アプリのクライアント ID",client),("テナント ID（シングルテナントアプリ・ゲスト接続で必要な場合）",hint)):
@@ -530,7 +567,22 @@ class Console:
             ttk.Entry(body,textvariable=var).pack(fill="x")
         browser_bar = ttk.Frame(body)
         browser_bar.pack(fill="x",pady=6)
-        button(browser_bar,"登録済みアプリでサインイン",lambda: discover("browser"))
+        browser = button(browser_bar,"登録済みアプリでサインイン",lambda: discover("browser"))
+        why = tk.StringVar(win)
+        ttk.Label(browser_bar, textvariable=why, foreground=MUTED, wraplength=pixels(win, 430)).pack(side="left")
+        def sign_in_actions(*_):
+            for control in (login, cached, demo_button):
+                enable(control, not self.busy)
+            reason = ""
+            try:
+                azure_id(client.get(), "クライアント ID")
+                if hint.get().strip():
+                    azure_id(hint.get(), "テナント ID")
+            except ValueError as exc:
+                reason = str(exc)
+            why.set("接続処理が終わるまでお待ちください。" if self.busy else reason)
+            enable(browser, not self.busy and not reason)
+        watch_values(browser, (self.busy_flag, client, hint), sign_in_actions)
 
     def sort_resources(self, column):
         self.sort_descending = column == self.sort_column and not self.sort_descending
@@ -579,7 +631,11 @@ class Console:
 
     def selection_count(self):
         count = len(self.resources.selection())
-        self.count.set(f"候補 {len(self.resources.get_children()):,} 件   /   選択 {count:,} 件")
+        total = len(self.resources.get_children())
+        hint = "　グラフは1件選択" if count > 1 else ""
+        self.count.set(f"候補 {total:,} 件   /   選択 {count:,} 件{hint}")
+        enable(self.select_all, count < total)
+        enable(self.graph_button, count == 1 and not self.busy)
         self.add_button.state(["!disabled"] if count else ["disabled"])
 
     def insert_targets(self, ids):
@@ -603,9 +659,14 @@ class Console:
         pools = sum(self.by_id[rid]["kind"] == "pool" for rid in ids)
         self.target_count.set(f"選択済み   DB {len(ids)-pools:,} 件   /   プール {pools:,} 件")
         allowed = bool(ids) and (not pools or len(ids) == 1)
-        self.plan_button.state(["!disabled"] if allowed else ["disabled"])
-        if not ids:
-            hint = "左の候補を選んで「対象に追加」を押してください。"
+        unidentified = any(self.by_id[rid]["kind"] == "db" and not self.by_id[rid]["uid"] for rid in ids)
+        enable(self.plan_button, allowed and not self.busy and not unidentified)
+        if self.busy:
+            hint = "処理が終わると、計画作成と負荷グラフを開けます。"
+        elif unidentified:
+            hint = "固有IDを取得できないDBがあります。台帳を再取得するか、そのDBを対象から外してください。"
+        elif not ids:
+            hint = "左で1件選ぶと負荷グラフを開けます。計画に含める行は「対象に追加 →」で右へ移します。"
         elif pools and len(ids) > 1:
             hint = "プールの調整は対象をプール1件にしてください。SQL・インデックス再構築はDBだけを対象にできます。"
         elif len(ids) == 1 and pools:
@@ -617,6 +678,8 @@ class Console:
         self.target_hint.set(hint)
 
     def metrics(self, view=None):
+        if self.busy:
+            return
         selected = [self.by_id[rid] for rid in (view or self.resources).selection()]
         if len(selected) != 1:
             raise ValueError("グラフを表示するリソースを 1 件選択してください")
@@ -626,8 +689,10 @@ class Console:
         toolbar.pack(fill="x")
         ids = [resource["id"]] + ([resource["pool"]] if resource["pool"] else [])
         choice, period = tk.StringVar(value=ids[0]), tk.StringVar(value="60")
-        ttk.Combobox(toolbar, values=ids, textvariable=choice, state="readonly", width=48).pack(side="left")
-        ttk.Combobox(toolbar, values=("15","60","1440"), textvariable=period, state="readonly", width=6).pack(side="left")
+        resource_choice = ttk.Combobox(toolbar, values=ids, textvariable=choice, state="readonly", width=48)
+        resource_choice.pack(side="left")
+        period_choice = ttk.Combobox(toolbar, values=("15","60","1440"), textvariable=period, state="readonly", width=6)
+        period_choice.pack(side="left")
         ttk.Label(toolbar,text="分").pack(side="left")
         caption = tk.StringVar()
         ttk.Label(body,textvariable=caption,font=(FONT,12,"bold")).pack(anchor="w",pady=8)
@@ -668,7 +733,12 @@ class Console:
                                 ("区間最大値" if data else "測定値なし"))
                     draw()
             self.start("負荷データを取得しています",lambda: self.api.metrics(rid,minutes),loaded, cancellable_read=True)
-        button(toolbar,"表示",fetch,True)
+        display = button(toolbar,"表示",fetch,True)
+        def graph_actions():
+            enable(resource_choice, len(ids) > 1 and not self.busy)
+            enable(period_choice, not self.busy)
+            enable(display, not self.busy)
+        self.watch_busy(display, graph_actions)
         canvas.bind("<Configure>",draw)
         fetch()
 
@@ -690,10 +760,12 @@ class Console:
         bottom.pack(side="bottom",fill="x")
         options = ttk.Frame(body)
         options.pack(side="bottom",fill="x",pady=8)
-        batch = entry(options,"バッチ件数","20",12)
-        parallel = entry(options,"最大同時 DB 数",str(fleet.DEFAULT_PARALLEL),12)
-        ceiling = entry(options,"負荷上限 (%)","80",12)
-        timeout = entry(options,"SQL タイムアウト (秒)","120",17)
+        db_options = ttk.Frame(options)
+        db_options.pack(side="left")
+        batch = entry(db_options,"バッチ件数","20",12)
+        parallel = entry(db_options,"最大同時 DB 数",str(fleet.DEFAULT_PARALLEL),12)
+        ceiling = entry(db_options,"負荷上限 (%)","80",12)
+        timeout = entry(db_options,"SQL タイムアウト (秒)","120",17)
         hours = entry(options,"計画の有効時間","8",12)
         actions = ttk.Notebook(body)
         actions.pack(fill="both",expand=True,pady=5)
@@ -737,37 +809,97 @@ class Console:
             ttk.Label(pages["scale"], text=impact + " 料金の変動や接続の瞬断が生じる場合があります。",
                       wraplength=690).pack(anchor="w",pady=12)
         else:
-            actions.tab(pages["scale"], state="disabled")
-        ttk.Label(body,text="SQL・再構築の事前条件（任意）　成立時に数値 1 を返す SELECT").pack(anchor="w")
-        check = text_box(body,height=2)
-        def save():
+            actions.tab(pages["scale"], state="disabled", text="リソース調整（単体DB・プール1件）")
+        checks = ttk.Frame(body)
+        checks.pack(fill="x")
+        ttk.Label(checks,text="SQL・再構築の事前条件（任意）　成立時に数値 1 を返す SELECT").pack(anchor="w")
+        check = text_box(checks,height=2)
+        parser = fleet.parser()
+        def number(var, label, maximum):
+            try:
+                value = int(var.get())
+                if 1 <= value <= maximum:
+                    return value
+            except ValueError:
+                pass
+            raise ValueError(f"{label}は1～{maximum}の整数を入力してください。")
+        def parameters():
             action = list(ACTION)[actions.index("current")]
-            args = fleet.parser().parse_args(["plan",action])
+            args = parser.parse_args(["plan",action])
             args.id, args.canary = ids, canary.get()
-            args.batch = fleet.bounded(1,fleet.MAX_BATCH)(batch.get())
-            if action != "scale":
-                args.parallel = fleet.bounded(1,fleet.MAX_PARALLEL)(parallel.get())
-            args.ceiling = fleet.bounded(1,100)(ceiling.get())
-            args.timeout = fleet.bounded(1,3600)(timeout.get())
-            args.hours = fleet.bounded(1,48)(hours.get())
-            args.sql_text = sql.get("1.0","end-1c").strip()
-            args.check_text = check.get("1.0","end-1c").strip()
-            args.schema,args.table,args.index = [v.get().strip() for v in (schema,table,index)]
+            args.hours = number(hours,"計画の有効時間",48)
             if action == "scale":
                 args.sku = sku.get().strip()
-                args.capacity = fleet.bounded(1,100000)(capacity.get())
+                if not args.sku:
+                    raise ValueError("変更後のSKU名を入力してください。")
+                args.capacity = number(capacity,"変更後の容量",100000)
+                if args.sku == sku_info.get("name") and args.capacity == sku_info.get("capacity"):
+                    raise ValueError("現在と同じ設定です。変更後のSKU名または容量を入力してください。")
+            else:
+                args.batch = number(batch,"バッチ件数",fleet.MAX_BATCH)
+                args.parallel = number(parallel,"最大同時DB数",fleet.MAX_PARALLEL)
+                args.ceiling = number(ceiling,"負荷上限",100)
+                args.timeout = number(timeout,"SQLタイムアウト",3600)
+                args.check_text = check.get("1.0","end-1c").strip()
+                if args.check_text:
+                    fleet.validate_script(args.check_text)
+                if action == "sql":
+                    args.sql_text = sql.get("1.0","end-1c").strip()
+                    if not args.sql_text:
+                        raise ValueError("実行するSQLを入力してください。")
+                    fleet.validate_script(args.sql_text)
+                else:
+                    args.schema,args.table,args.index = [v.get().strip() for v in (schema,table,index)]
+                    if not all((args.schema,args.table,args.index)):
+                        raise ValueError("スキーマ・テーブル・インデックスの名前を入力してください。")
+                    fleet.rebuild_sql(args.schema,args.table,args.index)
+            return args
+        def save():
+            args = parameters()
             plan = fleet.create(self.db,self.api,self.scope,args,self.catalog)
             win.destroy()
             self.tabs.select(1)
             self.history()
             self.jobs.selection_set(plan)
             self.details(plan)
-        button(bottom,"計画を保存して確認",save,True)
+        save_button = button(bottom,"計画を保存して確認",save,True)
         button(bottom,"閉じる",win.destroy)
+        reason = tk.StringVar(win)
+        ttk.Label(bottom,textvariable=reason,foreground=MUTED,wraplength=pixels(win,500)).pack(side="left")
+        def validate(*_):
+            try:
+                parameters()
+            except ValueError as exc:
+                reason.set(str(exc))
+                enable(save_button,False)
+            else:
+                reason.set("保存すると、対象と操作内容を確認できます。")
+                enable(save_button,True)
+        def mode_changed(*_):
+            if actions.select() == str(pages["scale"]):
+                db_options.pack_forget()
+                checks.pack_forget()
+            elif not db_options.winfo_manager():
+                db_options.pack(side="left",before=options.winfo_children()[-1])
+                checks.pack(fill="x")
+            validate()
+        fields = (batch, parallel, ceiling, timeout, hours, schema, table, index)
+        if can_scale:
+            fields += (sku, capacity)
+        watch_values(save_button, fields, validate)
+        def text_changed(e):
+            if e.widget.edit_modified():
+                e.widget.edit_modified(False)
+                validate()
+        for box in (sql,check):
+            box.edit_modified(False)
+            box.bind("<<Modified>>",text_changed)
+        actions.bind("<<NotebookTabChanged>>",mode_changed)
         if first["kind"] == "pool":
             actions.select(pages["scale"])
             for key in ("sql", "index"):
-                actions.tab(pages[key], state="disabled")
+                actions.tab(pages[key], state="disabled", text=ACTION[key] + "（DB専用）")
+        mode_changed()
 
     def history(self):
         previous = self.jobs.selection()
@@ -787,6 +919,9 @@ class Console:
                 local_time(r["created"]),local_time(r["expires"]),r["id"]))
         if previous and self.jobs.exists(previous[0]):
             self.jobs.selection_set(previous[0])
+        enable(self.open_button, self.jobs.selection())
+        self.history_hint.set("計画を選んで開くと、次の実行対象と保存済みの結果を確認できます。" if self.jobs.get_children()
+                              else "この接続先にはまだ計画がありません。「リソース台帳」で対象を追加し、計画を保存してください。")
 
     def open_selected(self):
         ids = self.jobs.selection()
@@ -805,7 +940,7 @@ class Console:
         bar = ttk.Frame(body)
         bar.pack(side="bottom",fill="x",pady=(5,0))
         footer = tk.StringVar()
-        ttk.Label(body,textvariable=footer).pack(side="bottom",anchor="w",pady=4)
+        ttk.Label(body,textvariable=footer,foreground=MUTED,wraplength=pixels(win,880)).pack(side="bottom",anchor="w",pady=4)
         notebook = ttk.Notebook(body)
         notebook.pack(fill="both",expand=True)
         tabs = {}
@@ -823,6 +958,8 @@ class Console:
             description += [f"最大同時 DB 数   {spec.get('parallel', 1)} 件   /   同じプールは常に 1 件ずつ",
                             f"負荷上限   {spec['ceiling']}%    SQL タイムアウト   {spec['timeout']} 秒",
                             "事前条件",spec.get("check") or "指定なし","実行 SQL",spec["sql"]]
+        run_bar = ttk.Frame(tabs["操作内容"])
+        run_bar.pack(side="bottom", fill="x")
         text_box(tabs["操作内容"],"\n\n".join(description),readonly=True)
         target_tab = tabs["対象ごとの状態"]
         verify_bar = ttk.Frame(target_tab)
@@ -837,7 +974,7 @@ class Console:
         def page(step):
             output_page.set(max(1,output_page.get()+step))
             render_results()
-        button(result_bar,"前へ",lambda:page(-1))
+        prev_button = button(result_bar,"前へ",lambda:page(-1))
         next_button = button(result_bar,"次へ",lambda:page(1))
         ttk.Label(result_bar,textvariable=pager).pack(side="left",padx=8)
         out = tree(result_frame,["DB / リソース","結果セット","行","結果"],[190,85,55,280])
@@ -846,6 +983,7 @@ class Console:
         def render_results():
             clear(out)
             start = (output_page.get()-1)*200
+            enable(prev_button, start > 0)
             seen = 0
             records = []
             headers = {}
@@ -889,23 +1027,48 @@ class Console:
             for label,i,j,cells,detail,name in records:
                 out.insert("","end",values=(label,i,j,*[cells.get(k,"") for k in headers],detail),tags=(name,))
             pager.set(f"{output_page.get()} ページ   /   表示 {len(out.get_children())} 行")
+        version = None
+        deadline = None
         def refresh():
+            nonlocal version, deadline
             if not win.winfo_exists():
                 self.history()
                 return
+            version = self.db.execute("PRAGMA data_version").fetchone()[0], self.db.total_changes
             p,spec,rows = fleet.load(self.db,plan,self.scope)
             counts = Counter(r["status"] for r in rows)
             title.set(f"{ACTION[spec['action']]}   /   {counts['done']:,} 件完了 ・ 全 {len(rows):,} 件")
             batch,token = fleet.phase(p,spec,rows)
             active = self.active_plan == plan
             uncertain = [str(r["n"]) for r in rows if r["status"] in ("unknown", "running")]
-            footer.set("実行中   " + self.status.get() if self.active_plan == plan else
-                       "実行結果が未確認です。「対象ごとの状態」で該当する行を確認してください。" if uncertain else
-                       f"次の承認範囲   {batch[0]['n']} ～ {batch[-1]['n']} 件目の未実行 {len(batch)} 件" if token else
-                       "   ".join(f"{STATE.get(k,k)} {v} 件" for k,v in counts.items())+
-                       ("   /   停止済み" if p["stop"] else ""))
-            approve.state(["!disabled"] if token and not self.busy else ["disabled"])
+            blocker = fleet.unconfirmed_task(self.db,self.scope) if token and not self.busy else None
+            deadline = p["expires"] if token else None
+            has_results = bool(self.db.execute("""SELECT 1 FROM tasks WHERE plan=?
+                AND (result IS NOT NULL OR error IS NOT NULL) LIMIT 1""", (plan,)).fetchone())
+            if active:
+                tip = "実行中です。今回の処理が終わると、次の対象を確認できます。"
+            elif self.busy:
+                tip = "進行中の処理が終わると操作できます。"
+            elif uncertain:
+                tip = "「対象ごとの状態」で結果未確認の行を選び、反映状況を確認してください。"
+            elif counts["done"] == len(rows):
+                tip = "全件完了しました。「実行結果」で結果の閲覧・保存ができます。"
+            elif p["stop"]:
+                tip = "この計画は終了しました。残っている対象を実行するには新しい計画を作成してください。"
+            elif not token:
+                tip = "計画の有効期限が過ぎました。実行するには新しい計画を作成してください。"
+            elif blocker:
+                tip = f"計画 {blocker[0]} の対象 #{blocker[1]} が結果未確認です。その計画を開いて確認結果を記録してください。"
+            else:
+                scope_label = "先行の1件" if batch[0]["n"] == 1 else f"次の{len(batch)}件"
+                tip = f"「操作内容」で{scope_label}を確認して実行できます。最終確認で対象を表示します。"
+            footer.set(tip)
+            enable(approve, token and not self.busy and not blocker)
             stop_button.state(["!disabled"] if token and not self.busy else ["disabled"])
+            notebook.tab(result_frame,state="normal" if has_results else "disabled",
+                         text="実行結果" if has_results else "実行結果（0件）")
+            for control in (csv_button,json_button):
+                enable(control, has_results and not self.busy)
             previous = targets.selection()
             clear(targets)
             for r in rows:
@@ -929,10 +1092,15 @@ class Console:
                                               EVENT_NAMES.get(r["event"],r["event"]),r["detail"]))
             render_results()
             self.history()
+        def check_changes():
+            current = self.db.execute("PRAGMA data_version").fetchone()[0], self.db.total_changes
+            if not self.busy and (version != current or (deadline and deadline <= fleet.now().isoformat())):
+                refresh()
+            timer[0] = self.root.after(500, check_changes)
         def execute():
             p,s,rows = fleet.load(self.db,plan,self.scope)
             batch,token = fleet.phase(p,s,rows)
-            if not token or self.busy:
+            if not token or self.busy or fleet.unconfirmed_task(self.db,self.scope):
                 refresh()
                 return
             if s["action"] == "scale":
@@ -959,8 +1127,10 @@ class Console:
                               lambda msg:self.events.put(("progress",None,msg)), cancellation)
             self.active_plan = plan
             self.sql_cancel = cancellation
-            self.start(f"{ACTION[s['action']]} を実行中（今回 {len(batch):,} 件）",work,lambda _: refresh(),refresh)
-            refresh()
+            def finish(*_):
+                if not win.winfo_exists():
+                    self.history()
+            self.start(f"{ACTION[s['action']]} を実行中（今回 {len(batch):,} 件）",work,finish,finish)
         def stop():
             self.stop_plan(plan, win)
             refresh()
@@ -1014,19 +1184,20 @@ class Console:
             save.state(["disabled"])
             def validate(*_):
                 save.state(["!disabled"] if observed.get() and note.get().strip() else ["disabled"])
-            observed.trace_add("write",validate)
-            note.trace_add("write",validate)
+            watch_values(save,(observed,note),validate)
             button(buttons,"閉じる",close_form)
             form.protocol("WM_DELETE_WINDOW",close_form)
-        approve = button(bar,"内容を確認して実行",execute,True)
-        stop_button = button(bar,"未開始分を停止",stop)
+        approve = button(run_bar,"内容を確認して実行",execute,True)
+        stop_button = button(run_bar,"未開始分を停止",stop)
         button(bar,"更新",refresh)
         verify = button(verify_bar,"確認結果を記録",reconcile)
         targets.bind("<<TreeviewSelect>>", lambda _: verify.state(["!disabled"] if targets.selection()
                      and targets.set(targets.selection()[0],1) == "結果未確認" and not self.busy else ["disabled"]))
-        button(bar,"CSV 保存",lambda:export(True))
-        button(bar,"JSONL 保存",lambda:export(False))
-        refresh()
+        csv_button = button(result_bar,"CSV 保存",lambda:export(True))
+        json_button = button(result_bar,"JSONL 保存",lambda:export(False))
+        self.watch_busy(win, refresh)
+        timer = [self.root.after(500, check_changes)]
+        win.bind("<Destroy>",lambda e: self.root.after_cancel(timer[0]) if e.widget == win else None,add="+")
 
     def inspect_result(self, view):
         selected = view.selection()
