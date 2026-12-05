@@ -55,11 +55,31 @@ class DesktopTest(unittest.TestCase):
                 picker = next(w for w in widgets(win) if isinstance(w,IndexPicker))
                 tabs = next(w for w in widgets(win) if isinstance(w,ttk.Notebook))
                 save = next(w for w in widgets(win) if isinstance(w,ttk.Button) and w["text"]=="計画を保存して確認")
+                method = next(w for w in widgets(win) if isinstance(w,ttk.Combobox) and "再構築（REBUILD）" in w["values"])
                 tabs.select(1)
                 self.wait_for(root,lambda: bool(picker.rows))
                 self.assertTrue(save.instate(["disabled"]))
                 picker.view.selection_set(picker.view.get_children()[0])
                 root.update()
+                self.assertTrue(save.instate(["disabled"]))
+                with patch.object(app.api, "diagnose_index", wraps=app.api.diagnose_index) as diagnose, \
+                     patch("desktop.messagebox.askyesno", return_value=False) as confirm:
+                    press(win, "選択した1件を診断…")
+                    diagnose.assert_not_called()
+                    self.assertIn(first["name"], confirm.call_args.args[1])
+                    self.assertIn("SAMPLED", confirm.call_args.args[1])
+                    self.assertEqual("no", confirm.call_args.kwargs["default"])
+                    confirm.return_value = True
+                    press(win, "選択した1件を診断…")
+                    self.wait_for(root, lambda: picker.last_diagnosis is not None)
+                    for button_text in ("計画に戻る", "診断結果", "計画に戻る"):
+                        if button_text == "計画に戻る":
+                            result = next(w for w in win.winfo_children() if isinstance(w,tk.Toplevel))
+                            self.assertTrue(any(w["text"] == "再編成を推奨" for w in widgets(result) if isinstance(w,ttk.Label)))
+                        press(win, button_text)
+                    diagnose.assert_called_once_with(first, picker.selection())
+                    self.assertTrue(save.instate(["disabled"]))
+                method.set("再編成（REORGANIZE）")
                 self.assertFalse(save.instate(["disabled"]))
                 picker.canary.set(second["id"])
                 self.wait_for(root,lambda: not app.busy)
@@ -71,6 +91,8 @@ class DesktopTest(unittest.TestCase):
                 self.assertEqual(1,len(picker.view.get_children()))
                 picker.view.selection_set(picker.view.get_children()[0])
                 root.update()
+                self.assertEqual("見送り（診断のみ）", method.get())
+                method.set("再構築（REBUILD）")
                 save.invoke()
                 plan = app.jobs.selection()[0]
                 p,spec,rows = fleet.load(app.db,plan,app.scope)

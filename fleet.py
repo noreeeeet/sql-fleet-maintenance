@@ -193,8 +193,9 @@ def create(db, api, scope, args, catalog=None):
         if args.action == "index":
             if not all((args.schema, args.table, args.index)):
                 raise ValueError("--schema --table --index が必要です")
-            spec.update(schema=args.schema, table=args.table, index=args.index,
-                        sql=rebuild_sql(args.schema, args.table, args.index))
+            method = getattr(args, "index_method", "rebuild")
+            spec.update(schema=args.schema, table=args.table, index=args.index, index_method=method,
+                        sql=rebuild_sql(args.schema, args.table, args.index, method))
             if getattr(args, "index_from_catalog", False):
                 spec["index_from_catalog"] = True
         else:
@@ -282,9 +283,12 @@ def preflight(api, target, spec):
     if spec["action"] != "scale":
         for rid in filter(None, (target["id"], target["pool"])):
             check_load(api.metrics(rid, 10), spec["ceiling"])
-    if spec.get("index_from_catalog"):
+    reorganize = spec.get("index_method") == "reorganize"
+    if spec.get("index_from_catalog") or reorganize:
         names = (spec["schema"], spec["table"], spec["index"])
-        if not api.list_indexes(target, names):
+        if reorganize and not api.list_indexes(target, names, require_page_locks=True):
+            raise ValueError(f"{target['server']} / {target['name']} で対象の存在とページロック許可を確認できず、再編成を停止しました")
+        if not reorganize and not api.list_indexes(target, names):
             raise ValueError(f"{target['server']} / {target['name']} で再構築対象 {names} を確認できません")
 
 
@@ -469,6 +473,8 @@ def parser():
     met.add_argument("--minutes", type=bounded(5, 10080), default=60)
     plan = sub.add_parser("plan", help="変更内容と対象を固定")
     plan.add_argument("action", choices=("sql", "index", "scale"))
+    plan.add_argument("--index-method", choices=("reorganize", "rebuild"), default="rebuild",
+                      help="インデックス保守方法。従来の計画は rebuild")
     for cmd in (inv, plan):
         cmd.add_argument("--id", action="append", help="完全なリソース ID。複数指定可")
         cmd.add_argument("--ids-file", type=Path, help="UTF-8、1 行 1 リソース ID")

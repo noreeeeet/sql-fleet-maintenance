@@ -25,7 +25,14 @@ BG = "#f3f6f8"
 FONT = "Yu Gothic UI"
 RESOURCE_COLUMNS = ("リソース名", "種別", "論理サーバー", "所属プール", "SKU", "容量", "状態")
 ALL_SERVERS = "すべてのサーバー"
-ACTION = {"sql": "SQL・DDL", "index": "インデックス再構築", "scale": "リソース調整"}
+ACTION = {"sql": "SQL・DDL", "index": "インデックス保守", "scale": "リソース調整"}
+INDEX_METHODS = {"再編成（REORGANIZE）": "reorganize", "再構築（REBUILD）": "rebuild"}
+
+
+def action_name(spec):
+    if spec["action"] == "index":
+        return "インデックス再編成" if spec.get("index_method") == "reorganize" else "インデックス再構築"
+    return ACTION[spec["action"]]
 STATE = {"pending":"未実行", "running":"結果未確認", "unknown":"結果未確認", "done":"完了",
          "verified-applied":"適用を確認", "verified-not-applied":"未適用を確認", "verified-partial":"部分適用"}
 EVENT_NAMES = {**STATE, "planned":"計画を作成", "approved":"実行を承認", "started":"実行開始",
@@ -152,6 +159,7 @@ class IndexPicker(ttk.Frame):
         self.canary = canary
         self.requested_db = None
         self.rows = []
+        self.last_diagnosis = None
         self.search = tk.StringVar(self)
         self.caption = tk.StringVar(self)
         bar = ttk.Frame(self)
@@ -163,6 +171,16 @@ class IndexPicker(ttk.Frame):
         ttk.Label(self, textvariable=self.caption, foreground=MUTED, wraplength=pixels(self, 760)).pack(anchor="w")
         self.view = tree(self, ["スキーマ", "テーブル", "インデックス"], [150, 245, 350])
         self.view.configure(height=4)
+        diag = button(bar, "選択した1件を診断…", self.diagnose)
+        previous = button(bar, "診断結果", self.show_diagnosis)
+        def controls(*_):
+            selection = self.view.selection()
+            enable(diag, selection and not app.busy)
+            enable(previous, selection and self.last_diagnosis and self.last_diagnosis[:2] ==
+                   (self.canary.get(), self.selection()) and not app.busy)
+        self.view.bind("<<TreeviewSelect>>", controls)
+        self.bind("<<DiagnosisChanged>>", controls)
+        app.watch_busy(diag, controls)
         watch_values(self, (self.search,), self.filter)
 
     def filter(self):
@@ -182,6 +200,7 @@ class IndexPicker(ttk.Frame):
     def reset(self):
         self.requested_db = None
         self.rows = []
+        self.last_diagnosis = None
         self.filter()
 
     def load(self):
@@ -205,8 +224,57 @@ class IndexPicker(ttk.Frame):
         if not selection or self.canary.get() != self.requested_db:
             if not self.rows:
                 raise ValueError("候補がない場合は取得元DB・参照権限を確認し、「候補を再取得」を押してください。")
-            raise ValueError("再構築するインデックスを一覧から1件選んでください。")
+            raise ValueError("対象のインデックスを一覧から1件選んでください。")
         return self.rows[int(selection[0])]
+
+    def diagnose(self):
+        if self.app.busy or not self.view.selection():
+            return
+        rid, names = self.canary.get(), self.selection()
+        target, api = self.app.by_id[rid], self.app.api
+        label = " / ".join(names)
+        scope = f"{target['server']} / {target['name']}\n{label}"
+        warning = (f"{scope}\n\nこのDBの選択インデックス1件を、全パーティションにわたって読み取ります。"
+                   "SAMPLED 診断はディスクI/OとCPUを消費し、小さいインデックスでは全ページを読むことがあります。"
+                   "本番では負荷の低い時間帯に実行してください。\n\n診断SQLを実行しますか？")
+        if isinstance(api, Demo):
+            warning = "デモ環境では模擬値を表示します。\n\n" + warning
+        if not messagebox.askyesno("診断の対象と負荷を確認", warning, parent=self.winfo_toplevel(), default="no"):
+            return
+        def loaded(data):
+            if self.winfo_exists() and self.canary.get() == rid:
+                self.last_diagnosis = (rid, names, data, datetime.now().strftime("%Y/%m/%d %H:%M:%S"))
+                self.event_generate("<<DiagnosisChanged>>")
+                self.show_diagnosis()
+        self.app.start(f"{target['name']} の選択インデックス1件を診断中",
+                       lambda: api.diagnose_index(target, names), loaded, cancellable_read=True)
+
+    def show_diagnosis(self):
+        if not self.last_diagnosis:
+            return
+        rid, names, data, measured = self.last_diagnosis
+        target = self.app.by_id[rid]
+        owner = self.winfo_toplevel()
+        win, body = dialog(owner, "インデックス診断結果", "760x460")
+        advice, reason = data.advice()
+        ttk.Label(body, text=advice, font=(FONT,15,"bold"), foreground=TEAL).pack(anchor="w")
+        ttk.Label(body, text=reason, wraplength=pixels(win,680)).pack(anchor="w",pady=(4,10))
+        def percent(value):
+            return "未取得" if value is None else f"{value:.1f}%"
+        source = "デモ模擬値" if isinstance(self.app.api, Demo) else "SAMPLED・リーフページの加重平均"
+        details = (f"{target['server']} / {target['name']}　 {' / '.join(names)}\n"
+                   f"{measured}　 {source}\n\n"
+                   f"ページ数 {data.pages:,}　 断片化 {percent(data.fragmentation)}　 ページ密度 {percent(data.density)}\n"
+                   f"フィルファクター {data.fill_factor or 100}%　 ページロック {'許可' if data.page_locks else '無効'}\n"
+                   f"使用統計の累積スキャン回数 {data.scans if data.scans is not None else '記録なし'}\n\n"
+                   "推奨はこのDBの測定値に基づく目安です。スキャン回数は統計のリセット後の累積です。"
+                   "複数DBの計画では他のDBの負荷・利用状況も確認してください。")
+        ttk.Label(body, text=details,wraplength=pixels(win,680)).pack(anchor="w")
+        def close():
+            win.destroy()
+            owner.grab_set()
+        ttk.Button(body, text="計画に戻る", command=close).pack(anchor="w",pady=12)
+        win.protocol("WM_DELETE_WINDOW",close)
 
 
 class Console:
@@ -732,13 +800,13 @@ class Console:
         elif not ids:
             hint = "左で1件選ぶと負荷グラフを開けます。計画に含める行は「対象に追加 →」で右へ移します。"
         elif pools and len(ids) > 1:
-            hint = "プールの調整は対象をプール1件にしてください。SQL・インデックス再構築はDBだけを対象にできます。"
+            hint = "プールの調整は対象をプール1件にしてください。SQL・インデックス保守はDBだけを対象にできます。"
         elif len(ids) == 1 and pools:
             hint = "このプールの共有容量を調整できます。変更は所属する全DBに影響します。"
         elif len(ids) == 1 and not self.by_id[ids[0]]["pool"]:
-            hint = "この単体DBで SQL・インデックス再構築・リソース調整を計画できます。"
+            hint = "この単体DBで SQL・インデックス保守・リソース調整を計画できます。"
         else:
-            hint = "選択済みDBで SQL・インデックス再構築を計画できます。容量の調整は単体DBまたはプール1件を選んでください。"
+            hint = "選択済みDBで SQL・インデックス保守を計画できます。容量の調整は単体DBまたはプール1件を選んでください。"
         self.target_hint.set(hint)
 
     def metrics(self, view=None):
@@ -854,8 +922,14 @@ class Console:
         button(sqlbar,"インデックス診断 SQL",lambda: replace(
             "SELECT name, tbl_name FROM sqlite_master WHERE type='index';" if demo else INDEX_STATS))
         sql = text_box(pages["sql"], default_sql, height=6)
-        ttk.Label(pages["index"],text="先行DBの一覧から1件を選びます。対象の各DBで、再構築前に同じスキーマ・テーブル・インデックス名を確認します。",
+        ttk.Label(pages["index"],text="先行DBの一覧から1件選びます。診断は任意です。保守は計画の保存後、承認した対象に実行します。",
                   wraplength=pixels(win,760)).pack(anchor="w",pady=(0,4))
+        methods = ttk.Frame(pages["index"])
+        methods.pack(side="bottom", fill="x", pady=4)
+        ttk.Label(methods,text="計画する操作").pack(side="left")
+        method = tk.StringVar(win,value="見送り（診断のみ）")
+        ttk.Combobox(methods,state="readonly",textvariable=method,
+                     values=("見送り（診断のみ）",*INDEX_METHODS),width=23).pack(side="left",padx=6)
         picker = IndexPicker(pages["index"], self, canary)
         picker.pack(fill="both",expand=True)
         if can_scale:
@@ -876,7 +950,7 @@ class Console:
             actions.tab(pages["scale"], state="disabled", text="リソース調整（単体DB・プール1件）")
         checks = ttk.Frame(body)
         checks.pack(fill="x")
-        ttk.Label(checks,text="SQL・再構築の事前条件（任意）　成立時に数値 1 を返す SELECT").pack(anchor="w")
+        ttk.Label(checks,text="SQL・インデックス保守の事前条件（任意）　成立時に数値 1 を返す SELECT").pack(anchor="w")
         check = text_box(checks,height=2)
         parser = fleet.parser()
         def number(var, label, maximum):
@@ -914,8 +988,14 @@ class Console:
                     fleet.validate_script(args.sql_text)
                 else:
                     args.schema,args.table,args.index = picker.selection()
+                    if method.get() not in INDEX_METHODS:
+                        raise ValueError("診断のみで終了できます。保守計画を保存する場合は操作を選んでください。")
+                    args.index_method = INDEX_METHODS[method.get()]
+                    if (args.index_method == "reorganize" and picker.last_diagnosis and
+                            picker.last_diagnosis[:2] == (canary.get(),picker.selection()) and not picker.last_diagnosis[2].page_locks):
+                        raise ValueError("診断したインデックスはページロックが無効のため再編成できません。")
                     args.index_from_catalog = True
-                    fleet.rebuild_sql(args.schema,args.table,args.index)
+                    fleet.rebuild_sql(args.schema,args.table,args.index,args.index_method)
             return args
         def save():
             args = parameters()
@@ -953,9 +1033,10 @@ class Console:
                 picker.load()
             validate()
         def source_changed():
+            method.set("見送り（診断のみ）")
             picker.reset()
             mode_changed()
-        fields = (batch, parallel, ceiling, timeout, hours, self.busy_flag)
+        fields = (batch, parallel, ceiling, timeout, hours, method, self.busy_flag)
         if can_scale:
             fields += (sku, capacity)
         watch_values(save_button, fields, validate)
@@ -967,8 +1048,17 @@ class Console:
             box.edit_modified(False)
             box.bind("<<Modified>>",text_changed)
         actions.bind("<<NotebookTabChanged>>",mode_changed)
-        picker.view.bind("<<TreeviewSelect>>",validate)
-        picker.bind("<<IndexSelectionChanged>>",validate)
+        last_selection = None
+        def selection_changed(*_):
+            nonlocal last_selection
+            selection = (canary.get(), picker.selection()) if picker.view.selection() else None
+            if selection != last_selection:
+                last_selection = selection
+                method.set("見送り（診断のみ）")
+            validate()
+        picker.view.bind("<<TreeviewSelect>>",selection_changed,add="+")
+        picker.bind("<<IndexSelectionChanged>>",selection_changed)
+        picker.bind("<<DiagnosisChanged>>",validate,add="+")
         if first["kind"] == "pool":
             actions.select(pages["scale"])
             for key in ("sql", "index"):
@@ -988,7 +1078,7 @@ class Console:
                       "確認記録済み・終了" if r["verified"] else "完了" if r["done"] == r["total"] else "停止済み" if r["stop"] else
                       "期限切れ" if r["expires"] <= fleet.now().isoformat() else "承認待ち")
             target = json.loads(r["first_target"])
-            self.jobs.insert("","end",iid=r["id"],values=(ACTION[json.loads(r["spec"])["action"]],
+            self.jobs.insert("","end",iid=r["id"],values=(action_name(json.loads(r["spec"])),
                 f"{target['server']} / {target['name']}",r["total"],r["done"],status,
                 local_time(r["created"]),local_time(r["expires"]),r["id"]))
         if previous and self.jobs.exists(previous[0]):
@@ -1111,7 +1201,7 @@ class Console:
             version = self.db.execute("PRAGMA data_version").fetchone()[0], self.db.total_changes
             p,spec,rows = fleet.load(self.db,plan,self.scope)
             counts = Counter(r["status"] for r in rows)
-            title.set(f"{ACTION[spec['action']]}   /   {counts['done']:,} 件完了 ・ 全 {len(rows):,} 件")
+            title.set(f"{action_name(spec)}   /   {counts['done']:,} 件完了 ・ 全 {len(rows):,} 件")
             batch,token = fleet.phase(p,spec,rows)
             active = self.active_plan == plan
             uncertain = [str(r["n"]) for r in rows if r["status"] in ("unknown", "running")]
@@ -1187,9 +1277,14 @@ class Console:
                 names = "\n".join(json.loads(r["target"])["id"] for r in batch[:4])
                 groups = {fleet.resource_group_key(json.loads(r["target"])) for r in batch}
                 concurrency = min(len(groups), s.get("parallel", 1))
-                msg = (f"接続先   {self.scope}\n{ACTION[s['action']]}   {len(batch)} 件    最大 {concurrency} 件同時\n\n{names}\n"+
+                impact = ""
+                if s.get("index_method") == "reorganize":
+                    impact = "再編成はI/O・ログを使用し、中断時は完了した部分が残る場合があります。\n"
+                elif "dm_db_index_physical_stats" in s.get("sql","").casefold():
+                    impact = "インデックス診断SQLは対象DBでページを読み取ります。全索引の調査はI/O負荷が高くなる場合があります。\n"
+                msg = (f"接続先   {self.scope}\n{action_name(s)}   {len(batch)} 件    最大 {concurrency} 件同時\n\n{names}\n"+
                        (f"ほか {len(batch)-4} 件\n" if len(batch)>4 else "")+
-                       "\nこの範囲の実行を開始しますか？")
+                       impact + "\nこの範囲の実行を開始しますか？")
             if not messagebox.askyesno("先行・バッチ実行の承認",msg,parent=win,default="no"):
                 return
             scope,api = self.scope,self.api
@@ -1204,7 +1299,7 @@ class Console:
             def finish(*_):
                 if not win.winfo_exists():
                     self.history()
-            self.start(f"{ACTION[s['action']]} を実行中（今回 {len(batch):,} 件）",work,finish,finish)
+            self.start(f"{action_name(s)} を実行中（今回 {len(batch):,} 件）",work,finish,finish)
         def stop():
             self.stop_plan(plan, win)
             refresh()
@@ -1233,7 +1328,7 @@ class Console:
             form, panel = dialog(win, "中断した処理の確認結果", "730x510")
             ttk.Label(panel,text=f"確認対象   {target['server']} / {target['name']}",font=(FONT,13,"bold")).pack(anchor="w")
             ttk.Label(panel,text=target["id"],wraplength=pixels(form,650)).pack(anchor="w")
-            example = {"scale":"Azureで現在のSKU・容量を確認します。", "index":"作業ログや監視記録で再構築の完了を確認します。",
+            example = {"scale":"Azureで現在のSKU・容量を確認します。", "index":"作業ログや監視記録でインデックス保守の完了を確認します。",
                        "sql":"例えば列追加なら、対象DBで列名・型が計画どおりか確認します。"}[spec["action"]]
             ttk.Label(panel,text="通信切断などでツールが完了を確認できなかった対象です。" + example,
                       wraplength=pixels(form,650)).pack(anchor="w",pady=8)

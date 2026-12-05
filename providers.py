@@ -26,12 +26,42 @@ METRICS = ("cpu_percent", "physical_data_read_percent", "log_write_percent")
 ROW_LIMIT = 1000
 read_cancel = ContextVar("read_cancel", default=None)
 RESULT_BYTES = 2_000_000
-INDEX_CATALOG = """SELECT s.name, t.name, i.name
-FROM sys.tables AS t
+INDEX_SOURCE = """ FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 JOIN sys.indexes AS i ON i.object_id = t.object_id
 WHERE t.is_ms_shipped = 0 AND t.is_memory_optimized = 0
   AND i.type IN (1, 2) AND i.is_disabled = 0 AND i.is_hypothetical = 0"""
+INDEX_CATALOG = "SELECT s.name, t.name, i.name" + INDEX_SOURCE
+INDEX_NAMES = " AND s.name=? AND t.name=? AND i.name=?"
+INDEX_PHYSICAL = """SELECT page_count, avg_fragmentation_in_percent, avg_page_space_used_in_percent
+FROM sys.dm_db_index_physical_stats(DB_ID(), ?, ?, NULL, 'SAMPLED')
+WHERE index_level=0 AND alloc_unit_type_desc='IN_ROW_DATA'"""
+
+
+@dataclass(frozen=True)
+class IndexDiagnosis:
+    pages: int
+    fragmentation: float | None
+    density: float | None
+    fill_factor: int
+    scans: int | None
+    page_locks: bool
+
+    def advice(self):
+        if self.pages == 0 or self.fragmentation is None or self.density is None:
+            return "判断保留", "リーフページの測定値がそろっていません。"
+        if self.pages < 1000:
+            return "今回は見送り", "1,000ページ未満で、物理配置を改善する効果が小さいと見込まれます。"
+        if not self.scans:
+            return "判断保留", "使用統計にスキャン実績がありません。統計のリセットや実際のクエリ負荷を確認してください。"
+        sparse = self.density <= (self.fill_factor or 100) - 15
+        if self.fragmentation < 5 and not sparse:
+            return "今回は見送り", "断片化が少なく、設定したフィルファクターに対するページ密度の低下も小さい状態です。"
+        if self.fragmentation >= 30 and sparse:
+            return "再構築を検討", "スキャン実績があり、断片化とページ密度の低下がともに目立ちます。I/O遅延と作業時間を確認してください。"
+        if not self.page_locks:
+            return "判断保留", "ページロックが無効で再編成できません。実際の読み取り性能への影響を確認して再構築を検討してください。"
+        return "再編成を推奨", "スキャン実績があり、断片化またはページ密度に改善の余地があります。再編成後に効果を比較してください。"
 
 
 def now():
@@ -79,10 +109,14 @@ def identifier(name):
     return "[" + name.replace("]", "]]") + "]"
 
 
-def rebuild_sql(schema, table, index):
-    return (f"ALTER INDEX {identifier(index)} ON {identifier(schema)}.{identifier(table)} "
-            "REBUILD WITH (ONLINE = ON (WAIT_AT_LOW_PRIORITY "
-            "(MAX_DURATION = 1 MINUTES, ABORT_AFTER_WAIT = SELF)), MAXDOP = 1)")
+def rebuild_sql(schema, table, index, method="rebuild"):
+    target = f"ALTER INDEX {identifier(index)} ON {identifier(schema)}.{identifier(table)}"
+    if method == "reorganize":
+        return target + " REORGANIZE"
+    if method != "rebuild":
+        raise ValueError("インデックスの保守方法が不正です")
+    return target + (" REBUILD WITH (ONLINE = ON (WAIT_AT_LOW_PRIORITY "
+                     "(MAX_DURATION = 1 MINUTES, ABORT_AFTER_WAIT = SELF)), MAXDOP = 1)")
 
 
 def record(raw):
@@ -367,16 +401,43 @@ class Azure(ArmClient):
         return pyodbc.connect(connect, attrs_before={1256: struct.pack("<I", len(token)) + token},
                               timeout=15, autocommit=False)
 
-    def list_indexes(self, target, names=None):
+    def list_indexes(self, target, names=None, *, require_page_locks=False):
         with closing(self.sql_connection(target)) as db:
             db.timeout = 30
             cursor = db.cursor()
             verify_sql_target(cursor, target)
+            catalog = INDEX_CATALOG + (" AND i.allow_page_locks=1" if require_page_locks else "")
             if names is not None:
-                cursor.execute(INDEX_CATALOG + " AND s.name=? AND t.name=? AND i.name=?", *names)
+                cursor.execute(catalog + INDEX_NAMES, *names)
             else:
-                cursor.execute(INDEX_CATALOG + " ORDER BY s.name, t.name, i.name")
+                cursor.execute(catalog + " ORDER BY s.name, t.name, i.name")
             return [tuple(row) for row in cursor]
+
+    def diagnose_index(self, target, names):
+        with closing(self.sql_connection(target)) as db:
+            db.timeout = 60
+            c = db.cursor()
+            verify_sql_target(c, target)
+            c.execute("SELECT i.object_id, i.index_id, i.fill_factor, i.allow_page_locks"
+                      + INDEX_SOURCE + INDEX_NAMES, *names)
+            row = c.fetchone()
+            if row is None or not row[0] or not row[1]:
+                raise ValueError("選択したインデックスが見つかりません。候補を再取得してください。")
+            obj, idx, fill, locks = row
+            c.execute("SELECT user_scans FROM sys.dm_db_index_usage_stats WHERE database_id=DB_ID() "
+                      "AND object_id=? AND index_id=?", obj, idx)
+            usage = c.fetchone()
+            cancel = read_cancel.get()
+            if cancel and cancel.is_set():
+                raise CancelledError()
+            c.execute(INDEX_PHYSICAL, obj, idx)
+            partitions = [r for r in c if r[0] > 0]
+            pages = sum(r[0] for r in partitions)
+            def weighted(column):
+                if pages and all(r[column] is not None for r in partitions):
+                    return sum(r[0] * r[column] for r in partitions) / pages
+                return None
+            return IndexDiagnosis(pages, weighted(1), weighted(2), fill, usage[0] if usage else None, bool(locks))
 
     def execute(self, target, spec, cancellation=None):
         if spec["action"] == "scale":
@@ -467,7 +528,12 @@ class Demo:
                      average=10 + (seed + n + j) % 35, maximum=20 + (seed + n + j) % 35)
                 for n in range(minutes - 1, -1, -1 if minutes <= 60 else -60) for j, m in enumerate(METRICS)]
 
-    def list_indexes(self, target, names=None):
+    def diagnose_index(self, target, names):
+        if not self.list_indexes(target, names):
+            raise ValueError("デモDBでインデックスを確認できません")
+        return IndexDiagnosis(4800, 18.5, 88.0, 100, 42, True)
+
+    def list_indexes(self, target, names=None, *, require_page_locks=False):
         path = self.directory / (target["uid"] + ".sqlite")
         if path.exists():
             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -499,8 +565,11 @@ class Demo:
                                      (spec["index"],)).fetchone()
                     if row != (spec["table"],) or spec["schema"] not in ("dbo", "main"):
                         raise ValueError("指定インデックスがありません")
-                    db.execute('REINDEX "' + spec["index"].replace('"', '""') + '"')
-                    output = []
+                    if spec.get("index_method") == "reorganize":
+                        output = [{"demo": "再編成の模擬実行"}]
+                    else:
+                        db.execute('REINDEX "' + spec["index"].replace('"', '""') + '"')
+                        output = []
                 else:
                     output = results(db.execute(spec["sql"]))
             db.commit()

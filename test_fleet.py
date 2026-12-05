@@ -124,6 +124,39 @@ class AzureSqlCancelTests(unittest.TestCase):
 
 
 class AzureIndexCatalogTests(unittest.TestCase):
+    def test_physical_diagnosis_only_queries_exact_index_and_weights_partitions(self):
+        api = providers.Azure("tenant/sub", None, credential=Mock())
+        target, names = {"name": "orders"}, ("dbo", "orders", "ix_amount")
+        with patch.object(api, "sql_connection") as connect:
+            cursor = connect.return_value.cursor.return_value
+            cursor.fetchone.side_effect = [("orders",), (91, 2, 90, True), (12,)]
+            cursor.__iter__.return_value = [(1000, 10., 85.), (3000, 30., 75.)]
+            result = api.diagnose_index(target, names)
+            self.assertEqual(providers.IndexDiagnosis(4000, 25., 77.5, 90, 12, True), result)
+            cursor.execute.assert_called_with(providers.INDEX_PHYSICAL, 91, 2)
+            self.assertEqual(names, cursor.execute.call_args_list[1].args[1:])
+            for metadata in (None, (None, 2, 0, True), (91, None, 0, True)):
+                cursor.reset_mock()
+                cursor.fetchone.side_effect = [("orders",), metadata]
+                with self.assertRaisesRegex(ValueError, "見つかりません"):
+                    api.diagnose_index(target, names)
+                self.assertEqual(2, cursor.execute.call_count)
+
+    def test_index_advice_explains_deferral_and_maintenance_options(self):
+        for values, label in (
+            ((100, 85, 40, 0, 42, True), "今回は見送り"),
+            ((5000, 31, 70, 100, None, True), "判断保留"),
+            ((5000, 32, None, 100, 42, True), "判断保留"),
+            ((5000, 4, 78, 80, 42, True), "今回は見送り"),
+            ((5000, 18, 88, 100, 42, True), "再編成を推奨"),
+            ((5000, 18, 88, 100, 42, False), "判断保留"),
+            ((5000, 30, 85, 0, 42, True), "再構築を検討"),
+        ):
+            with self.subTest(values=values):
+                advice, reason = providers.IndexDiagnosis(*values).advice()
+                self.assertEqual(label, advice)
+                self.assertTrue(reason)
+
     def test_index_lookup_checks_database_and_binds_names(self):
         api = providers.Azure("tenant/sub", None, credential=Mock())
         target = {"name":"orders"}
@@ -461,6 +494,23 @@ class FleetTests(unittest.TestCase):
         args.id = [self.ids[0]]
         with self.assertRaises(ValueError):
             fleet.create(self.db,self.api,"demo",args,self.items)
+
+    def test_reorganize_plan_checks_page_locks_then_runs_chosen_method(self):
+        args = fleet.parser().parse_args(["plan","index","--id",self.ids[0],"--schema","dbo",
+                                          "--table","orders","--index","ix_orders_amount","--index-method","reorganize"])
+        plan = fleet.create(self.db,self.api,"demo",args,self.items)
+        spec = fleet.load(self.db,plan,"demo")[1]
+        self.assertEqual("ALTER INDEX [ix_orders_amount] ON [dbo].[orders] REORGANIZE", spec["sql"])
+        with patch.object(self.api, "list_indexes", return_value=[]) as lookup:
+            with self.assertRaisesRegex(ValueError, "ページロック"):
+                self.run_phase(plan)
+            self.assertTrue(lookup.call_args.kwargs["require_page_locks"])
+        self.assertEqual(["pending"], self.statuses(plan))
+        self.run_phase(plan)
+        task = fleet.load(self.db,plan,"demo")[2][0]
+        self.assertEqual("done",task["status"])
+        result = self.db.execute("SELECT result FROM tasks WHERE plan=?", (plan,)).fetchone()[0]
+        self.assertIn("模擬実行",json.loads(result)[0]["demo"])
 
     def test_result_truncation_and_precondition(self):
         with closing(sqlite3.connect(":memory:")) as db:
