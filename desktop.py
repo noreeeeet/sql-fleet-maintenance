@@ -121,6 +121,12 @@ def local_time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%m/%d %H:%M:%S")
 
 
+def resource_kind(resource):
+    if resource["kind"] == "pool":
+        return "プール"
+    return "プール所属 DB" if resource["pool"] else "単体 DB"
+
+
 class Console:
     def __init__(self, root, directory):
         self.root = root
@@ -137,6 +143,8 @@ class Console:
         self.context = tk.StringVar()
         self.summary = tk.StringVar()
         self.count = tk.StringVar()
+        self.target_count = tk.StringVar()
+        self.target_hint = tk.StringVar()
         self.search = tk.StringVar()
         self.kind = tk.StringVar(value="すべて")
         self.sort_column = None
@@ -202,13 +210,35 @@ class Console:
         ttk.Entry(filters, textvariable=self.tag, width=18).pack(side="left")
         for var in (self.search, self.tag, self.kind):
             var.trace_add("write", lambda *_: self.filter())
-        actions = ttk.Frame(inv)
-        actions.pack(side="bottom", fill="x", pady=(8, 0))
-        button(actions, "計画を作成", self.editor, True)
-        button(actions, "負荷グラフ", self.metrics)
-        button(actions, "表示中を全選択", lambda: self.resources.selection_set(self.resources.get_children()))
-        ttk.Label(actions, textvariable=self.count).pack(side="right")
-        self.resources = tree(inv, RESOURCE_COLUMNS, [210,105,130,140,130,75,90], True)
+        ttk.Label(inv, textvariable=self.target_hint, foreground=MUTED, wraplength=pixels(root, 720)).pack(
+            side="bottom", anchor="w", pady=(5, 0))
+        lists = ttk.Frame(inv)
+        lists.pack(fill="both", expand=True)
+        lists.columnconfigure(0, weight=3, uniform="lists")
+        lists.columnconfigure(1, weight=2, uniform="lists")
+        lists.rowconfigure(0, weight=1)
+        left, right = ttk.Frame(lists), ttk.Frame(lists)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        ttk.Label(left, textvariable=self.count, font=(FONT, 11, "bold")).pack(anchor="w")
+        ttk.Label(right, textvariable=self.target_count, font=(FONT, 11, "bold")).pack(anchor="w")
+        left_bar, right_bar = ttk.Frame(left), ttk.Frame(right)
+        for bar in (left_bar, right_bar):
+            bar.pack(side="bottom", fill="x", pady=(4, 0))
+        button(left_bar, "表示中を全選択", lambda: self.resources.selection_set(self.resources.get_children()))
+        self.add_button = button(left_bar, "対象に追加 →", self.add_targets, True)
+        button(left_bar, "負荷グラフ", self.metrics)
+        self.remove_button = button(right_bar, "← 対象から外す", self.remove_targets)
+        self.plan_button = button(right_bar, "計画を作成", self.editor, True)
+        self.resources = tree(left, RESOURCE_COLUMNS, [185,105,120,125,110,95,80], True)
+        self.resources.column(0, minwidth=pixels(root, 140))
+        self.targets = tree(right, ["リソース名", "論理サーバー", "種別", "所属プール"], [165,105,100,115], True)
+        self.targets.column(0, minwidth=pixels(root, 120))
+        self.targets.bind("<<TreeviewSelect>>", lambda _: self.remove_button.state(
+            ["!disabled"] if self.targets.selection() else ["disabled"]))
+        self.remove_button.state(["disabled"])
+        self.targets.bind("<Double-1>", lambda e: self.metrics(self.targets)
+                          if self.targets.identify_region(e.x, e.y) == "cell" and self.targets.identify_row(e.y) else None)
         for column in range(len(RESOURCE_COLUMNS)):
             self.resources.heading(column, command=lambda c=column: self.sort_resources(c))
         self.resources.bind("<<TreeviewSelect>>", lambda _: self.selection_count())
@@ -269,12 +299,20 @@ class Console:
             self.root.after(100, self.dispatch)
 
     def install(self, scope, api, catalog):
+        current = {r["id"]: r for r in catalog}
+        retained = []
+        if scope == self.scope and api is self.api:
+            for rid in self.targets.get_children():
+                if rid in current and self.by_id[rid]["uid"] == current[rid]["uid"]:
+                    retained.append(rid)
+        clear(self.targets)
         server = self.server_filter.get() if scope == self.scope else ALL_SERVERS
         servers = sorted({r["server"] for r in catalog}, key=str.casefold)
         self.server_filter.configure(values=(ALL_SERVERS, *servers))
         self.server_filter.set(server if server in servers else ALL_SERVERS)
         self.scope, self.api, self.catalog = scope, api, catalog
-        self.by_id = {r["id"]: r for r in catalog}
+        self.by_id = current
+        self.insert_targets(retained)
         self.context.set("デモ環境  /  ローカル" if scope == "demo" else
                          f"Azure  /  {getattr(api,'account','') or 'CLI'}  /  {api.sub[:8]}")
         dbs = [r for r in catalog if r["kind"] == "db"]
@@ -282,6 +320,7 @@ class Console:
         self.summary.set(f"{len(dbs):,} データベース     {pooled:,} プール所属     {len(dbs)-pooled:,} 単体     "
                          f"{len(catalog)-len(dbs):,} プール")
         self.filter(preserve_selection=False)
+        self.update_targets()
         self.history()
 
     def refresh(self):
@@ -385,24 +424,27 @@ class Console:
         tag = self.tag.get().strip()
         server = self.server_filter.get()
         kind_filter = self.kind.get()
+        chosen = set(self.targets.get_children())
         rows = []
         for r in self.catalog:
+            if r["id"] in chosen:
+                continue
             if server != ALL_SERVERS and r["server"] != server:
                 continue
-            kind = "プール" if r["kind"] == "pool" else ("プール所属 DB" if r["pool"] else "単体 DB")
+            kind = resource_kind(r)
             if kind_filter not in ("すべて",kind):
                 continue
             if search and search not in (r["id"] + " " + r["pool"]).casefold():
                 continue
             if tag and tag not in [f"{k}={v}" for k,v in r["tags"].items()]:
                 continue
-            capacity = r["sku"].get("capacity")
+            capacity = "プール共有" if r["pool"] else r["sku"].get("capacity")
             values = (r["name"], kind, r["server"], r["pool"].rsplit("/", 1)[-1] or "—",
                       r["sku"].get("name") or "", capacity if capacity is not None else "—", r["state"] or "")
             rows.append((r["id"], values))
         column = self.sort_column
         if column == RESOURCE_COLUMNS.index("容量"):
-            rows.sort(key=lambda row: -1 if row[1][column] == "—" else row[1][column],
+            rows.sort(key=lambda row: -1 if isinstance(row[1][column], str) else row[1][column],
                       reverse=self.sort_descending)
         elif column is not None:
             rows.sort(key=lambda row: row[1][column].casefold(), reverse=self.sort_descending)
@@ -413,16 +455,46 @@ class Console:
         self.selection_count()
 
     def selection_count(self):
-        self.count.set(f"表示 {len(self.resources.get_children()):,} 件   /   選択 {len(self.resources.selection()):,} 件")
+        count = len(self.resources.selection())
+        self.count.set(f"候補 {len(self.resources.get_children()):,} 件   /   選択 {count:,} 件")
+        self.add_button.state(["!disabled"] if count else ["disabled"])
 
-    def selected(self):
-        ids = self.resources.selection()
+    def insert_targets(self, ids):
+        for rid in ids:
+            r = self.by_id[rid]
+            self.targets.insert("", "end", iid=rid, values=(r["name"], r["server"], resource_kind(r),
+                                                           r["pool"].rsplit("/", 1)[-1] or "—"))
+
+    def add_targets(self):
+        self.insert_targets(self.resources.selection())
+        self.filter()
+        self.update_targets()
+
+    def remove_targets(self):
+        self.targets.delete(*self.targets.selection())
+        self.filter()
+        self.update_targets()
+
+    def update_targets(self):
+        ids = self.targets.get_children()
+        pools = sum(self.by_id[rid]["kind"] == "pool" for rid in ids)
+        self.target_count.set(f"選択済み   DB {len(ids)-pools:,} 件   /   プール {pools:,} 件")
+        allowed = bool(ids) and (not pools or len(ids) == 1)
+        self.plan_button.state(["!disabled"] if allowed else ["disabled"])
         if not ids:
-            raise ValueError("台帳から対象を選択してください")
-        return [self.by_id[rid] for rid in ids]
+            hint = "左の候補を選んで「対象に追加」を押してください。"
+        elif pools and len(ids) > 1:
+            hint = "プールの調整は対象をプール1件にしてください。SQL・インデックス再構築はDBだけを対象にできます。"
+        elif len(ids) == 1 and pools:
+            hint = "このプールの共有容量を調整できます。変更は所属する全DBに影響します。"
+        elif len(ids) == 1 and not self.by_id[ids[0]]["pool"]:
+            hint = "この単体DBで SQL・インデックス再構築・リソース調整を計画できます。"
+        else:
+            hint = "選択済みDBで SQL・インデックス再構築を計画できます。容量の調整は単体DBまたはプール1件を選んでください。"
+        self.target_hint.set(hint)
 
-    def metrics(self):
-        selected = self.selected()
+    def metrics(self, view=None):
+        selected = [self.by_id[rid] for rid in (view or self.resources).selection()]
         if len(selected) != 1:
             raise ValueError("グラフを表示するリソースを 1 件選択してください")
         resource = selected[0]
@@ -478,12 +550,16 @@ class Console:
         fetch()
 
     def editor(self):
-        selected = self.selected()
+        ids = list(self.targets.get_children())
+        if not ids or self.plan_button.instate(["disabled"]):
+            raise ValueError(self.target_hint.get())
+        first = self.by_id[ids[0]]
+        can_scale = len(ids) == 1 and not first["pool"]
         if self.busy:
             raise ValueError("処理の完了をお待ちください")
-        ids = [r["id"] for r in selected]
         win, body = dialog(self.root, "メンテナンス計画を作成", "900x720")
         ttk.Label(body, text=f"メンテナンス計画   /   {len(ids):,} 件", font=(FONT,16,"bold")).pack(anchor="w")
+        ttk.Label(body, text=self.target_hint.get(), foreground=MUTED).pack(anchor="w")
         ttk.Label(body, text="先行実行するリソース").pack(anchor="w",pady=(8,0))
         canary = tk.StringVar(value=ids[0])
         ttk.Combobox(body,textvariable=canary,values=ids,state="readonly").pack(fill="x",pady=(0,6))
@@ -523,14 +599,22 @@ class Console:
         table = entry(idx,"テーブル","orders" if demo else "")
         index = entry(idx,"インデックス","ix_orders_amount" if demo else "")
         ttk.Label(pages["index"],text="指定したインデックスをオンラインで再構築します。ロック競合時は自身の処理を中止します。",wraplength=690).pack(anchor="w",pady=12)
-        sku_info = selected[0]["sku"]
-        ttk.Label(pages["scale"],text=f"選択先の現在の SKU    {fleet.encode(sku_info)}").pack(anchor="w")
-        scale = ttk.Frame(pages["scale"])
-        scale.pack(fill="x",pady=5)
-        sku = entry(scale,"変更後の SKU 名",sku_info.get("name",""))
-        capacity = entry(scale,"変更後の容量",str(sku_info.get("capacity","")))
-        ttk.Label(pages["scale"],text="対象は単体 DB またはプール 1 件です。プール変更は所属する全 DB に影響します。"
-                  "料金の変動や接続の瞬断が生じる場合があります。",wraplength=690).pack(anchor="w",pady=12)
+        if can_scale:
+            sku_info = first["sku"]
+            impact = "この単体DBに適用します。"
+            if first["kind"] == "pool":
+                members = sum(r["pool"].casefold() == first["id"].casefold() for r in self.catalog)
+                impact = f"このプールの共有容量を変更します。影響する所属DBは {members:,} 件です。"
+            ttk.Label(pages["scale"], text=f"{resource_kind(first)}   {first['server']} / {first['name']}").pack(anchor="w")
+            ttk.Label(pages["scale"], text=f"現在の SKU   {sku_info.get('name', '—')}    容量   {sku_info.get('capacity', '—')}").pack(anchor="w")
+            scale = ttk.Frame(pages["scale"])
+            scale.pack(fill="x",pady=5)
+            sku = entry(scale,"変更後の SKU 名",sku_info.get("name",""))
+            capacity = entry(scale,"変更後の容量",str(sku_info.get("capacity","")))
+            ttk.Label(pages["scale"], text=impact + " 料金の変動や接続の瞬断が生じる場合があります。",
+                      wraplength=690).pack(anchor="w",pady=12)
+        else:
+            actions.tab(pages["scale"], state="disabled")
         ttk.Label(body,text="SQL・再構築の事前条件（任意）　成立時に数値 1 を返す SELECT").pack(anchor="w")
         check = text_box(body,height=2)
         def save():
@@ -557,8 +641,10 @@ class Console:
             self.details(plan)
         button(bottom,"計画を保存して確認",save,True)
         button(bottom,"閉じる",win.destroy)
-        if selected[0]["kind"] == "pool":
+        if first["kind"] == "pool":
             actions.select(pages["scale"])
+            for key in ("sql", "index"):
+                actions.tab(pages[key], state="disabled")
 
     def history(self):
         previous = self.jobs.selection()
@@ -599,7 +685,8 @@ class Console:
         first = json.loads(rows[0]["target"])
         description = [f"先行対象   {first['id']}", f"対象数   {len(rows)} 件   /   先行後は {spec['batch']} 件ずつ承認"]
         if spec["action"] == "scale":
-            description += ["現在の SKU   "+fleet.encode(first["sku"]),"変更後の SKU   "+fleet.encode(spec["sku"])]
+            description = [f"変更対象   {resource_kind(first)}   {first['id']}",
+                           "現在の SKU   "+fleet.encode(first["sku"]),"変更後の SKU   "+fleet.encode(spec["sku"])]
             if "members" in spec:
                 description += [f"影響する所属 DB   {len(spec['members'])} 件"] + [m[0] for m in spec["members"]]
         else:
@@ -696,13 +783,19 @@ class Console:
             if not token or self.busy:
                 refresh()
                 return
-            names = "\n".join(json.loads(r["target"])["id"] for r in batch[:4])
-            groups = {fleet.resource_group_key(json.loads(r["target"])) for r in batch}
-            concurrency = min(len(groups), s.get("parallel", 1))
-            msg = (f"接続先   {self.scope}\n{ACTION[s['action']]}   {len(batch)} 件    最大 {concurrency} 件同時\n\n{names}\n"+
-                   (f"ほか {len(batch)-4} 件\n" if len(batch)>4 else "")+
-                   (f"所属 {len(s['members'])} DB に影響します。\n" if "members" in s else "")+
-                   "\nこの範囲の実行を開始しますか？")
+            if s["action"] == "scale":
+                before, after = first["sku"], s["sku"]
+                impact = f"共有容量の変更が所属DB {len(s['members']):,} 件に影響します。" if "members" in s else "この単体DBに適用します。"
+                msg = (f"接続先   {self.scope}\n変更対象   {resource_kind(first)}\n{first['id']}\n\n"
+                       f"SKU   {before.get('name', '—')} → {after['name']}\n"
+                       f"容量   {before.get('capacity', '—')} → {after['capacity']}\n\n{impact}\n実行しますか？")
+            else:
+                names = "\n".join(json.loads(r["target"])["id"] for r in batch[:4])
+                groups = {fleet.resource_group_key(json.loads(r["target"])) for r in batch}
+                concurrency = min(len(groups), s.get("parallel", 1))
+                msg = (f"接続先   {self.scope}\n{ACTION[s['action']]}   {len(batch)} 件    最大 {concurrency} 件同時\n\n{names}\n"+
+                       (f"ほか {len(batch)-4} 件\n" if len(batch)>4 else "")+
+                       "\nこの範囲の実行を開始しますか？")
             if not messagebox.askyesno("先行・バッチ実行の承認",msg,parent=win,default="no"):
                 return
             scope,api = self.scope,self.api
