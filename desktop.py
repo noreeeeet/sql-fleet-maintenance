@@ -145,6 +145,70 @@ def resource_kind(resource):
     return "プール所属 DB" if resource["pool"] else "単体 DB"
 
 
+class IndexPicker(ttk.Frame):
+    def __init__(self, parent, app, canary):
+        super().__init__(parent)
+        self.app = app
+        self.canary = canary
+        self.requested_db = None
+        self.rows = []
+        self.search = tk.StringVar(self)
+        self.caption = tk.StringVar(self)
+        bar = ttk.Frame(self)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="絞り込み").pack(side="left")
+        ttk.Entry(bar, textvariable=self.search, width=24).pack(side="left", padx=(5, 12))
+        reload_button = button(bar, "候補を再取得", self.load)
+        app.watch_busy(reload_button, lambda: enable(reload_button, not app.busy))
+        ttk.Label(self, textvariable=self.caption, foreground=MUTED, wraplength=pixels(self, 760)).pack(anchor="w")
+        self.view = tree(self, ["スキーマ", "テーブル", "インデックス"], [150, 245, 350])
+        self.view.configure(height=4)
+        watch_values(self, (self.search,), self.filter)
+
+    def filter(self):
+        clear(self.view)
+        text = self.search.get().strip().casefold()
+        for n, row in enumerate(self.rows):
+            if not text or any(text in name.casefold() for name in row):
+                self.view.insert("", "end", iid=str(n), values=row)
+        target = self.app.by_id[self.canary.get()]
+        prefix = f"取得元   {target['server']} / {target['name']}"
+        if self.rows:
+            self.caption.set(f"{prefix}　表示 {len(self.view.get_children()):,} / {len(self.rows):,} 件")
+        else:
+            self.caption.set(prefix)
+        self.event_generate("<<IndexSelectionChanged>>")
+
+    def reset(self):
+        self.requested_db = None
+        self.rows = []
+        self.filter()
+
+    def load(self):
+        if self.app.busy:
+            return
+        rid = self.canary.get()
+        api, target = self.app.api, self.app.by_id[rid]
+        self.reset()
+        self.requested_db = rid
+        def loaded(rows):
+            if self.winfo_exists() and rid == self.canary.get():
+                self.rows = rows
+                self.filter()
+                if not rows:
+                    self.caption.set(f"{target['server']} / {target['name']} に参照できる対象インデックスがありません。")
+        self.app.start(f"{target['name']} のインデックス候補を取得中",
+                       lambda: api.list_indexes(target), loaded, cancellable_read=True)
+
+    def selection(self):
+        selection = self.view.selection()
+        if not selection or self.canary.get() != self.requested_db:
+            if not self.rows:
+                raise ValueError("候補がない場合は取得元DB・参照権限を確認し、「候補を再取得」を押してください。")
+            raise ValueError("再構築するインデックスを一覧から1件選んでください。")
+        return self.rows[int(selection[0])]
+
+
 class Console:
     def __init__(self, root, directory):
         self.root = root
@@ -755,7 +819,9 @@ class Console:
         ttk.Label(body, text=self.target_hint.get(), foreground=MUTED).pack(anchor="w")
         ttk.Label(body, text="先行実行するリソース").pack(anchor="w",pady=(8,0))
         canary = tk.StringVar(value=ids[0])
-        ttk.Combobox(body,textvariable=canary,values=ids,state="readonly").pack(fill="x",pady=(0,6))
+        canary_box = ttk.Combobox(body,textvariable=canary,values=ids,state="readonly")
+        canary_box.pack(fill="x",pady=(0,6))
+        self.watch_busy(canary_box, lambda: enable(canary_box, len(ids) > 1 and not self.busy))
         bottom = ttk.Frame(body)
         bottom.pack(side="bottom",fill="x")
         options = ttk.Frame(body)
@@ -788,12 +854,10 @@ class Console:
         button(sqlbar,"インデックス診断 SQL",lambda: replace(
             "SELECT name, tbl_name FROM sqlite_master WHERE type='index';" if demo else INDEX_STATS))
         sql = text_box(pages["sql"], default_sql, height=6)
-        idx = ttk.Frame(pages["index"])
-        idx.pack(fill="x",pady=5)
-        schema = entry(idx,"スキーマ","dbo")
-        table = entry(idx,"テーブル","orders" if demo else "")
-        index = entry(idx,"インデックス","ix_orders_amount" if demo else "")
-        ttk.Label(pages["index"],text="指定したインデックスをオンラインで再構築します。ロック競合時は自身の処理を中止します。",wraplength=690).pack(anchor="w",pady=12)
+        ttk.Label(pages["index"],text="先行DBの一覧から1件を選びます。対象の各DBで、再構築前に同じスキーマ・テーブル・インデックス名を確認します。",
+                  wraplength=pixels(win,760)).pack(anchor="w",pady=(0,4))
+        picker = IndexPicker(pages["index"], self, canary)
+        picker.pack(fill="both",expand=True)
         if can_scale:
             sku_info = first["sku"]
             impact = "この単体DBに適用します。"
@@ -849,9 +913,8 @@ class Console:
                         raise ValueError("実行するSQLを入力してください。")
                     fleet.validate_script(args.sql_text)
                 else:
-                    args.schema,args.table,args.index = [v.get().strip() for v in (schema,table,index)]
-                    if not all((args.schema,args.table,args.index)):
-                        raise ValueError("スキーマ・テーブル・インデックスの名前を入力してください。")
+                    args.schema,args.table,args.index = picker.selection()
+                    args.index_from_catalog = True
                     fleet.rebuild_sql(args.schema,args.table,args.index)
             return args
         def save():
@@ -867,6 +930,10 @@ class Console:
         reason = tk.StringVar(win)
         ttk.Label(bottom,textvariable=reason,foreground=MUTED,wraplength=pixels(win,500)).pack(side="left")
         def validate(*_):
+            if self.busy:
+                reason.set("取得が終わると計画を保存できます。")
+                enable(save_button,False)
+                return
             try:
                 parameters()
             except ValueError as exc:
@@ -882,8 +949,13 @@ class Console:
             elif not db_options.winfo_manager():
                 db_options.pack(side="left",before=options.winfo_children()[-1])
                 checks.pack(fill="x")
+            if actions.select() == str(pages["index"]) and picker.requested_db != canary.get():
+                picker.load()
             validate()
-        fields = (batch, parallel, ceiling, timeout, hours, schema, table, index)
+        def source_changed():
+            picker.reset()
+            mode_changed()
+        fields = (batch, parallel, ceiling, timeout, hours, self.busy_flag)
         if can_scale:
             fields += (sku, capacity)
         watch_values(save_button, fields, validate)
@@ -895,11 +967,13 @@ class Console:
             box.edit_modified(False)
             box.bind("<<Modified>>",text_changed)
         actions.bind("<<NotebookTabChanged>>",mode_changed)
+        picker.view.bind("<<TreeviewSelect>>",validate)
+        picker.bind("<<IndexSelectionChanged>>",validate)
         if first["kind"] == "pool":
             actions.select(pages["scale"])
             for key in ("sql", "index"):
                 actions.tab(pages[key], state="disabled", text=ACTION[key] + "（DB専用）")
-        mode_changed()
+        watch_values(win,(canary,),source_changed)
 
     def history(self):
         previous = self.jobs.selection()

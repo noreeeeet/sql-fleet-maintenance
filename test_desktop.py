@@ -1,4 +1,5 @@
 """Exercise the desktop workflow against a separate local demo store."""
+import gc
 import tempfile
 import sqlite3
 import threading
@@ -10,7 +11,7 @@ from tkinter import ttk
 from unittest.mock import patch
 
 import fleet
-from desktop import Console, create_root, pixels
+from desktop import Console, IndexPicker, create_root, pixels
 from providers import Subscription
 
 
@@ -31,6 +32,59 @@ def close_test_window(root):
 
 
 class DesktopTest(unittest.TestCase):
+    def setUp(self):
+        # Finalize the previous test's Tk interpreter on its owning thread.
+        gc.collect()
+        self.addCleanup(gc.collect)
+
+    def test_pick_index_then_stop_before_db_missing_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = create_root()
+            root.withdraw()
+            app = Console(root, Path(tmp))
+            try:
+                first, second = app.catalog[1:3]
+                path = app.api.directory / (first["uid"] + ".sqlite")
+                db = sqlite3.connect(path)
+                db.executescript('CREATE TABLE "sales.v2"(id INT); CREATE INDEX "ix] special" ON "sales.v2"(id);')
+                db.close()
+                app.resources.selection_set([first["id"], second["id"]])
+                app.add_targets()
+                app.editor()
+                win = next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+                picker = next(w for w in widgets(win) if isinstance(w,IndexPicker))
+                tabs = next(w for w in widgets(win) if isinstance(w,ttk.Notebook))
+                save = next(w for w in widgets(win) if isinstance(w,ttk.Button) and w["text"]=="計画を保存して確認")
+                tabs.select(1)
+                self.wait_for(root,lambda: bool(picker.rows))
+                self.assertTrue(save.instate(["disabled"]))
+                picker.view.selection_set(picker.view.get_children()[0])
+                root.update()
+                self.assertFalse(save.instate(["disabled"]))
+                picker.canary.set(second["id"])
+                self.wait_for(root,lambda: not app.busy)
+                self.assertEqual([("dbo","orders","ix_orders_amount")],picker.rows)
+                self.assertTrue(save.instate(["disabled"]))
+                picker.canary.set(first["id"])
+                self.wait_for(root,lambda: not app.busy)
+                picker.search.set("SPECIAL")
+                self.assertEqual(1,len(picker.view.get_children()))
+                picker.view.selection_set(picker.view.get_children()[0])
+                root.update()
+                save.invoke()
+                plan = app.jobs.selection()[0]
+                p,spec,rows = fleet.load(app.db,plan,app.scope)
+                self.assertIn("[ix]] special] ON [dbo].[sales.v2]",spec["sql"])
+                args = fleet.parser().parse_args(["run",plan,"--approve",fleet.phase(p,spec,rows)[1]])
+                fleet.run(app.db,app.api,app.scope,app.directory,args,lambda _: None)
+                args.approve = fleet.phase(*fleet.load(app.db,plan,app.scope))[1]
+                with self.assertRaisesRegex(ValueError, "再構築対象"):
+                    fleet.run(app.db,app.api,app.scope,app.directory,args,lambda _: None)
+                self.assertEqual(["done","pending"],[r["status"] for r in fleet.load(app.db,plan,app.scope)[2]])
+            finally:
+                app.db.close()
+                close_test_window(root)
+
     def test_detail_controls_follow_blockers_expiry_and_results(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = create_root()

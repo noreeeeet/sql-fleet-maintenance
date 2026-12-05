@@ -195,6 +195,8 @@ def create(db, api, scope, args, catalog=None):
                 raise ValueError("--schema --table --index が必要です")
             spec.update(schema=args.schema, table=args.table, index=args.index,
                         sql=rebuild_sql(args.schema, args.table, args.index))
+            if getattr(args, "index_from_catalog", False):
+                spec["index_from_catalog"] = True
         else:
             if getattr(args, "sql_text", None):
                 spec["sql"] = validate_script(args.sql_text)
@@ -280,6 +282,10 @@ def preflight(api, target, spec):
     if spec["action"] != "scale":
         for rid in filter(None, (target["id"], target["pool"])):
             check_load(api.metrics(rid, 10), spec["ceiling"])
+    if spec.get("index_from_catalog"):
+        names = (spec["schema"], spec["table"], spec["index"])
+        if not api.list_indexes(target, names):
+            raise ValueError(f"{target['server']} / {target['name']} で再構築対象 {names} を確認できません")
 
 
 def run_target(directory, api, plan, n, target, spec, halt, journal_lock, cancellation=None):

@@ -123,6 +123,29 @@ class AzureSqlCancelTests(unittest.TestCase):
             self.assertFalse(handle.handles)
 
 
+class AzureIndexCatalogTests(unittest.TestCase):
+    def test_index_lookup_checks_database_and_binds_names(self):
+        api = providers.Azure("tenant/sub", None, credential=Mock())
+        target = {"name":"orders"}
+        names = ("sales", "daily.orders", "ix] amount")
+        with patch.object(api,"sql_connection") as connect:
+            db = connect.return_value
+            cursor = db.cursor.return_value
+            cursor.fetchone.return_value = ("orders",)
+            cursor.__iter__.return_value = [names]
+            self.assertEqual([names], api.list_indexes(target, names))
+            query, *params = cursor.execute.call_args.args
+            self.assertIn("sys.indexes", query)
+            self.assertNotIn(names[2], query)
+            self.assertEqual(names, tuple(params))
+            db.commit.assert_not_called()
+            cursor.reset_mock()
+            cursor.fetchone.return_value = ("other",)
+            with self.assertRaisesRegex(ValueError,"接続先"):
+                api.list_indexes(target)
+            self.assertEqual(1,cursor.execute.call_count)
+
+
 class AzureMetricsTests(unittest.TestCase):
     def test_timespan_uses_utc_seconds_for_graph_and_preflight(self):
         api = providers.Azure("tenant/sub", None, credential=Mock())

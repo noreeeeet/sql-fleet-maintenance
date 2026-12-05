@@ -26,6 +26,12 @@ METRICS = ("cpu_percent", "physical_data_read_percent", "log_write_percent")
 ROW_LIMIT = 1000
 read_cancel = ContextVar("read_cancel", default=None)
 RESULT_BYTES = 2_000_000
+INDEX_CATALOG = """SELECT s.name, t.name, i.name
+FROM sys.tables AS t
+JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+JOIN sys.indexes AS i ON i.object_id = t.object_id
+WHERE t.is_ms_shipped = 0 AND t.is_memory_optimized = 0
+  AND i.type IN (1, 2) AND i.is_disabled = 0 AND i.is_hypothetical = 0"""
 
 
 def now():
@@ -350,9 +356,7 @@ class Azure(ArmClient):
             time.sleep(10)
         raise TimeoutError("Azure の完了状態を確認できませんでした")
 
-    def execute(self, target, spec, cancellation=None):
-        if spec["action"] == "scale":
-            return self.scale(target, spec)
+    def sql_connection(self, target):
         import pyodbc
         if not re.fullmatch(r"[A-Za-z0-9-]+", target["server"]):
             raise ValueError("論理サーバー名が不正です")
@@ -360,14 +364,28 @@ class Azure(ArmClient):
         database = "{" + target["name"].replace("}", "}}") + "}"
         connect = (f"Driver={{ODBC Driver 18 for SQL Server}};Server=tcp:{target['server']}.database.windows.net,1433;"
                    f"Database={database};Encrypt=yes;TrustServerCertificate=no;ConnectRetryCount=0;APP=SQL Fleet Maintenance")
-        with closing(pyodbc.connect(connect, attrs_before={1256: struct.pack("<I", len(token)) + token},
-                                    timeout=15, autocommit=False)) as db:
+        return pyodbc.connect(connect, attrs_before={1256: struct.pack("<I", len(token)) + token},
+                              timeout=15, autocommit=False)
+
+    def list_indexes(self, target, names=None):
+        with closing(self.sql_connection(target)) as db:
+            db.timeout = 30
+            cursor = db.cursor()
+            verify_sql_target(cursor, target)
+            if names is not None:
+                cursor.execute(INDEX_CATALOG + " AND s.name=? AND t.name=? AND i.name=?", *names)
+            else:
+                cursor.execute(INDEX_CATALOG + " ORDER BY s.name, t.name, i.name")
+            return [tuple(row) for row in cursor]
+
+    def execute(self, target, spec, cancellation=None):
+        if spec["action"] == "scale":
+            return self.scale(target, spec)
+        with closing(self.sql_connection(target)) as db:
             db.timeout = spec["timeout"]
             c = db.cursor()
             with cancellation.watch(c.cancel) if cancellation else nullcontext():
-                c.execute("SET XACT_ABORT ON; SET LOCK_TIMEOUT 5000; SET DEADLOCK_PRIORITY LOW; SELECT DB_NAME()")
-                if c.fetchone()[0] != target["name"]:
-                    raise ValueError("SQL 接続先 DB が計画と異なります")
+                verify_sql_target(c, target)
                 if cancellation:
                     cancellation.check()
                 if spec.get("check"):
@@ -378,6 +396,12 @@ class Azure(ArmClient):
                 output = results(c)
             db.commit()
             return output
+
+
+def verify_sql_target(cursor, target):
+    cursor.execute("SET XACT_ABORT ON; SET LOCK_TIMEOUT 5000; SET DEADLOCK_PRIORITY LOW; SELECT DB_NAME()")
+    if cursor.fetchone()[0] != target["name"]:
+        raise ValueError("SQL 接続先 DB が計画と異なります")
 
 
 def validate_check(cursor):
@@ -443,6 +467,17 @@ class Demo:
                      average=10 + (seed + n + j) % 35, maximum=20 + (seed + n + j) % 35)
                 for n in range(minutes - 1, -1, -1 if minutes <= 60 else -60) for j, m in enumerate(METRICS)]
 
+    def list_indexes(self, target, names=None):
+        path = self.directory / (target["uid"] + ".sqlite")
+        if path.exists():
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                rows = db.execute("""SELECT 'dbo', tbl_name, name FROM sqlite_master
+                    WHERE type='index' AND sql IS NOT NULL ORDER BY tbl_name, name""").fetchall()
+        else:
+            # Demo databases are provisioned on their first execution.
+            rows = [("dbo", "orders", "ix_orders_amount")]
+        return rows if names is None else [row for row in rows if row == names]
+
     def execute(self, target, spec, cancellation=None):
         if spec["action"] == "scale":
             with closing(sqlite3.connect(self.catalog)) as db:
@@ -464,7 +499,7 @@ class Demo:
                                      (spec["index"],)).fetchone()
                     if row != (spec["table"],) or spec["schema"] not in ("dbo", "main"):
                         raise ValueError("指定インデックスがありません")
-                    db.execute("REINDEX " + identifier(spec["index"]))
+                    db.execute('REINDEX "' + spec["index"].replace('"', '""') + '"')
                     output = []
                 else:
                     output = results(db.execute(spec["sql"]))

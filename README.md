@@ -33,7 +33,7 @@ Azure Public Cloud に対応しています。GUI はログイン情報からテ
 | 操作 | 実行内容と確認点 |
 | --- | --- |
 | SQL・DDL | 対象 DB ごとに接続を開き、事前条件と信頼できる T-SQL の 1 バッチを実行します。通常のトランザクション対応 SQL は DB 単位でコミットします。自己コミット、外部副作用、別トランザクションを開くストアドプロシージャはこの保護の外です。対象全体をまたぐロールバックはありません。参照運用は読み取り専用の DB 権限で行ってください。 |
-| インデックス | SQL エディターの「インデックス診断 SQL」で大きな行ストアインデックスのページ数と断片化を確認できます。「インデックス再構築」は指定した 1 インデックスに ONLINE、MAXDOP 1、低優先ロック待ち、自身を中止する設定を適用します。実行の要否は負荷・利用状況と合わせて判断してください。オンライン操作でもロックと追加領域が必要です。[Microsoft のインデックス保守指針](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/reorganize-and-rebuild-indexes) |
+| インデックス | 「インデックス再構築」を開くと、先行DBで参照できるユーザーテーブルの有効なディスクベース行ストアインデックスが表示されます。スキーマ・テーブル・インデックス名で絞り込み、1行を選択します。各DBで実行前に同じ名前の組み合わせを確認し、見つからない場合はそのDBに着手せず後続を停止します。計画は ONLINE、MAXDOP 1、低優先ロック待ちを使用します。サイズ・断片化の確認には SQL エディターの「インデックス診断 SQL」を使えます。[Microsoft のインデックス保守指針](https://learn.microsoft.com/en-us/sql/relational-databases/indexes/reorganize-and-rebuild-indexes) |
 | リソース調整 | 単体 DB またはプール 1 件について、現在の tier・family の範囲で SKU 名と容量を指定します。リージョン・SKU で利用可能な有効な組み合わせを選択してください。プール所属 DB はプールを選択して調整します。計画に所属全 DB を記録し、実行直前に所属の変化を確認します。Azure の受理後は操作を追跡し、SKU と稼働状態を照合します。価格や接続に影響する操作です。[DB 更新](https://learn.microsoft.com/en-us/rest/api/sql/databases/update?view=rest-sql-2023-08-01) / [プール更新](https://learn.microsoft.com/en-us/rest/api/sql/elastic-pools/update?view=rest-sql-2023-08-01) |
 | 負荷による停止 | SQL と再構築の直前に、DB と所属プールの直近 5 分以内の CPU・データ I/O・ログ I/O の最大値を検査します。いずれかの指標に新しい値がない場合、または上限以上の場合は対象に着手しません。既定上限は 80% です。計測には遅延があり、処理中の急変は実行前の検査対象外です。[Azure SQL のメトリックス](https://learn.microsoft.com/en-us/azure/azure-sql/database/monitoring-sql-database-azure-monitor-reference?view=azuresql) |
 
