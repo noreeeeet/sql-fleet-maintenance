@@ -37,11 +37,53 @@ class DesktopTest(unittest.TestCase):
         gc.collect()
         self.addCleanup(gc.collect)
 
+    def test_demo_requires_connection_on_each_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for first_launch in (True, False):
+                root = create_root()
+                root.withdraw()
+                with patch("desktop.Demo") as demo, patch("desktop.Azure") as azure:
+                    app = Console(root, directory)
+                    app.connect_button.invoke()
+                    root.grab_current().destroy()
+                    app.reload_button.invoke()
+                    demo.assert_not_called()
+                    azure.assert_not_called()
+                try:
+                    self.assertIsNone(app.api)
+                    self.assertIsNone(app.scope)
+                    self.assertEqual("未接続",app.context.get())
+                    self.assertEqual("接続",app.connect_button["text"])
+                    self.assertFalse(app.tabs.winfo_manager())
+                    self.assertFalse(app.resources.get_children())
+                    self.assertFalse(app.jobs.get_children())
+                    self.assertTrue(app.plan_button.instate(["disabled"]))
+                    self.assertTrue(app.reload_button.instate(["disabled"]))
+                    self.assertEqual(not first_launch,(directory / "demo").exists())
+                    app.connect_button.invoke()
+                    press(root.grab_current(),"デモに接続")
+                    self.assertEqual("demo",app.scope)
+                    self.assertEqual("pack",app.tabs.winfo_manager())
+                    self.assertEqual("接続先を変更",app.connect_button["text"])
+                    self.assertFalse(app.reload_button.instate(["disabled"]))
+                    self.assertEqual(1033,len(app.resources.get_children()))
+                    if first_launch:
+                        args = fleet.parser().parse_args(["plan","sql","--id",app.catalog[1]["id"]])
+                        args.sql_text = "SELECT 1"
+                        plan = fleet.create(app.db,app.api,app.scope,args,app.catalog)
+                    else:
+                        self.assertEqual((plan,),app.jobs.get_children())
+                finally:
+                    app.db.close()
+                    close_test_window(root)
+
     def test_pick_index_then_stop_before_db_missing_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = create_root()
             root.withdraw()
             app = Console(root, Path(tmp))
+            app.connect_demo()
             try:
                 first, second = app.catalog[1:3]
                 path = app.api.directory / (first["uid"] + ".sqlite")
@@ -112,6 +154,7 @@ class DesktopTest(unittest.TestCase):
             root = create_root()
             root.withdraw()
             app = Console(root, Path(tmp))
+            app.connect_demo()
             try:
                 app.resources.selection_set([r["id"] for r in app.catalog[1:3]])
                 app.add_targets()
@@ -153,6 +196,7 @@ class DesktopTest(unittest.TestCase):
             root = create_root()
             root.withdraw()
             app = Console(root, Path(tmp))
+            app.connect_demo()
             try:
                 args = fleet.parser().parse_args(["plan","sql"])
                 args.id = [app.catalog[1]["id"]]
@@ -194,6 +238,7 @@ class DesktopTest(unittest.TestCase):
             root = create_root()
             root.withdraw()
             app = Console(root, Path(tmp))
+            app.connect_demo()
             try:
                 self.assertTrue(app.open_button.instate(["disabled"]))
                 self.assertTrue(app.graph_button.instate(["disabled"]))
@@ -261,6 +306,7 @@ class DesktopTest(unittest.TestCase):
             root = create_root()
             root.withdraw()
             app = Console(root, Path(tmp))
+            app.connect_demo()
             try:
                 args = fleet.parser().parse_args(["plan","sql"])
                 first, second = app.catalog[1:3]
@@ -303,6 +349,7 @@ class DesktopTest(unittest.TestCase):
             root = create_root()
             root.withdraw()
             app = Console(root, Path(tmp))
+            app.connect_demo()
             try:
                 sample = app.catalog[1]
                 def resource(server, name, capacity):
@@ -372,6 +419,7 @@ class DesktopTest(unittest.TestCase):
             root = create_root()
             root.withdraw()
             app = Console(root, Path(tmp))
+            app.connect_demo()
             try:
                 pool, pooled = app.catalog[:2]
                 pooled["sku"] = {"name": "ElasticPool", "capacity": 0}
@@ -477,6 +525,7 @@ class DesktopTest(unittest.TestCase):
             errors = []
             root.report_callback_exception = lambda typ,exc,tb: errors.append(str(exc))
             app = Console(root,Path(tmp))
+            app.connect_demo()
             self.assertEqual(1033,len(app.resources.get_children()))
             app.tag.set("Role=ClientDB")
             self.assertEqual(1031,len(app.resources.get_children()))
@@ -515,6 +564,7 @@ class DesktopTest(unittest.TestCase):
             root = create_root()
             root.attributes("-alpha", 0)
             app = Console(root, Path(tmp))
+            app.connect_demo()
             tabs = app.tabs
             def tab_size(index):
                 def hits(x, y):

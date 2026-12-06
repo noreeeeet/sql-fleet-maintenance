@@ -2,7 +2,7 @@
 
 Windows x64 用のデスクトップアプリです。GitHub の Releases から `SqlFleet.exe` をダウンロードして起動します。ソースからビルドすると `dist\SqlFleet.exe` が生成されます。
 
-初期画面はローカルデモです。1,032 件の DB と 1 件のプールがあり、テナント DB は `t0001_aonagi_logistics`、`t0002_tsukishiro_foods` のような架空の企業名で表示します。1,031 件のテナント DB に `Role=ClientDB` タグがあります。旧名で保存したデモ計画の履歴は閲覧できます。続きの実行には現在の DB 名で計画を作成してください。
+起動時は毎回「未接続」です。右上の **接続** から Azure の接続方法を選ぶか、**デモに接続** を選んでローカルデモを開きます。デモには 1,032 件の DB と 1 件のプールがあり、テナント DB は `t0001_aonagi_logistics`、`t0002_tsukishiro_foods` のような架空の企業名で表示します。1,031 件のテナント DB に `Role=ClientDB` タグがあります。旧名で保存したデモ計画の履歴は閲覧できます。続きの実行には現在の DB 名で計画を作成してください。
 
 ## 最初の操作
 
@@ -23,7 +23,7 @@ CLI では計画作成時に `--batch 20 --parallel 4` のように指定しま�
 
 Azure Public Cloud に対応しています。GUI はログイン情報からテナント ID と有効なサブスクリプションを取得します。接続先が 1 件なら台帳を開き、複数ならサブスクリプション名・アカウント・ID の一覧から選択します。選択した 1 サブスクリプションの論理サーバー、プール、ユーザー DB を取得します。
 
-- **Azure にログイン**は端末の Azure CLI を使います。アプリ登録や ID 入力は不要です。**接続先を変更 → Azure にログイン**でアカウントを選びます。すでに端末で `az login` 済みなら、**Azure CLI のログインを使用**で既存の接続先を取得できます。[Windows 版 Azure CLI](https://learn.microsoft.com/ja-jp/cli/azure/install-azure-cli-windows)
+- **Azure にログイン**は端末の Azure CLI を使います。アプリ登録や ID 入力は不要です。**接続 → Azure にログイン**（接続後は **接続先を変更**）でアカウントを選びます。すでに端末で `az login` 済みなら、**Azure CLI のログインを使用**で既存の接続先を取得できます。[Windows 版 Azure CLI](https://learn.microsoft.com/ja-jp/cli/azure/install-azure-cli-windows)
 - **登録済みアプリでサインイン**は組織のデスクトップ用アプリのクライアント ID を使用します。ログインしたディレクトリのサブスクリプションを自動取得します。シングルテナントのアプリやゲストとして別のディレクトリに接続する場合はテナント ID を指定できます。モバイル・デスクトップ用リダイレクト URI は `http://localhost:8400`、委任された API アクセスは Azure Service Management と Azure SQL Database の `user_impersonation` を構成してください。トークンはプロセス内に保持します。[Microsoft の対話型認証の仕様](https://learn.microsoft.com/en-us/python/api/azure-identity/azure.identity.interactivebrowsercredential?view=azure-python)
 - **台帳・監視**には対象リソースの読み取りと `Microsoft.Insights/metrics/read` が必要です。**リソース調整**には対象 DB またはプールの write 権限が必要です。Azure RBAC と各 DB 内の SQL 権限は個別に設定します。
 - **SQL 接続**には端末で利用できる x64 版 Microsoft ODBC Driver 18 for SQL Server、Azure SQL の Entra 認証設定、対象 DB のユーザーと SQL 権限が必要です。利用する操作ごとに SELECT、DDL、インデックス操作、診断 DMV の権限を割り当ててください。端末から SQL エンドポイントに接続できるネットワーク・DNS が必要です。TLS の証明書を検証します。[ODBC Driver の配布元](https://learn.microsoft.com/en-us/sql/connect/odbc/download-odbc-driver-for-sql-server) / [Entra アクセストークンと ODBC](https://learn.microsoft.com/en-us/sql/connect/odbc/using-azure-active-directory?view=sql-server-ver17)

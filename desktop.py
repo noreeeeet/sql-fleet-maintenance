@@ -290,8 +290,8 @@ class Console:
         self.root = root
         self.directory = directory
         self.db = fleet.store(directory)
-        self.scope = "demo"
-        self.api = Demo("demo", directory)
+        self.scope = None
+        self.api = None
         self.catalog = []
         self.by_id = {}
         self.busy_flag = tk.BooleanVar(value=False)
@@ -301,7 +301,7 @@ class Console:
         self.activity_text = tk.StringVar()
         self.events = queue.Queue()
         self.status = tk.StringVar(value="準備完了")
-        self.context = tk.StringVar()
+        self.context = tk.StringVar(value="未接続")
         self.summary = tk.StringVar()
         self.count = tk.StringVar()
         self.target_count = tk.StringVar()
@@ -343,7 +343,7 @@ class Console:
         head.pack(fill="x")
         tk.Label(head, text="Azure SQL メンテナンス", font=(FONT, 18, "bold"),
                  bg=NAVY, fg="white").pack(side="left")
-        self.connect_button = ttk.Button(head, text="接続先を変更", command=self.connect)
+        self.connect_button = ttk.Button(head, text="接続", command=self.connect)
         self.connect_button.pack(side="right")
         tk.Label(head, textvariable=self.context, bg=NAVY, fg="#cae5e9",
                  padx=12, font=(FONT, 10)).pack(side="right")
@@ -352,8 +352,12 @@ class Console:
         self.spinner = ttk.Progressbar(foot, mode="indeterminate", length=70)
         self.spinner.pack(side="right")
         ttk.Label(foot, textvariable=self.status).pack(side="left")
-        self.tabs = ttk.Notebook(root)
-        self.tabs.pack(fill="both", expand=True, padx=16, pady=(14, 0))
+        self.workspace = ttk.Frame(root)
+        self.workspace.pack(fill="both", expand=True, padx=16, pady=(14, 0))
+        self.welcome = ttk.Label(self.workspace, text="右上の「接続」から接続先を選んでください。",
+                                 font=(FONT, 14), anchor="center")
+        self.welcome.pack(fill="both", expand=True)
+        self.tabs = ttk.Notebook(self.workspace)
         inv = ttk.Frame(self.tabs, padding=12)
         hist = ttk.Frame(self.tabs, padding=12)
         self.tabs.add(inv, text="リソース台帳")
@@ -422,10 +426,10 @@ class Console:
         self.jobs.bind("<<TreeviewSelect>>", lambda _: enable(self.open_button, self.jobs.selection()))
         self.jobs.bind("<Double-1>", lambda e: self.open_selected() if self.jobs.identify_row(e.y) else None)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self.install(self.scope, self.api, self.api.inventory())
+        enable(self.open_button, False)
         def main_actions():
             enable(self.connect_button, not self.busy)
-            enable(self.reload_button, not self.busy)
+            enable(self.reload_button, self.api is not None and not self.busy)
             self.selection_count()
             self.update_targets()
         self.watch_busy(root, main_actions)
@@ -529,7 +533,7 @@ class Console:
         cancel_event = self.cancel_read
         self.status.set(label)
         self.spinner.start()
-        containers = [(self.root, self.tabs)]
+        containers = [(self.root, self.workspace)]
         owner = self.root.grab_current()
         if owner and owner.winfo_toplevel() != self.root:
             window = owner.winfo_toplevel()
@@ -601,6 +605,7 @@ class Console:
             self.root.after(100, self.dispatch)
 
     def install(self, scope, api, catalog):
+        first_connection = self.api is None
         current = {r["id"]: r for r in catalog}
         retained = []
         if scope == self.scope and api is self.api:
@@ -624,9 +629,21 @@ class Console:
         self.filter(preserve_selection=False)
         self.update_targets()
         self.history()
+        if first_connection:
+            self.welcome.destroy()
+            self.tabs.pack(fill="both", expand=True)
+            self.connect_button.configure(text="接続先を変更")
+            enable(self.reload_button, not self.busy)
+            self.status.set("接続しました")
 
     def refresh(self):
+        if self.api is None:
+            return
         self.start("台帳を取得しています", self.api.inventory, lambda catalog: self.install(self.scope,self.api,catalog), cancellable_read=True)
+
+    def connect_demo(self):
+        api = Demo("demo", self.directory)
+        self.install("demo", api, api.inventory())
 
     def connect(self):
         if self.busy:
@@ -693,9 +710,8 @@ class Console:
         def demo():
             if self.busy:
                 return
+            self.connect_demo()
             win.destroy()
-            api = Demo("demo", self.directory)
-            self.install("demo", api, api.inventory())
 
         ttk.Label(body,text="Azure に接続",font=(FONT,15,"bold")).pack(anchor="w",pady=(0,6))
         ttk.Label(body,text="Azure CLI でサインインすると、アクセスできる接続先を自動取得します。").pack(anchor="w")
@@ -703,7 +719,7 @@ class Console:
         actions.pack(fill="x",pady=8)
         login = button(actions,"Azure にログイン",lambda: discover("login"),True)
         cached = button(actions,"Azure CLI のログインを使用",lambda: discover("cached"))
-        demo_button = button(actions,"デモ環境",demo)
+        demo_button = button(actions,"デモに接続",demo)
         ttk.Separator(body).pack(fill="x",pady=10)
         ttk.Label(body,text="組織の登録済みアプリで接続",font=(FONT,11,"bold")).pack(anchor="w")
         for label, var in (("アプリのクライアント ID",client),("テナント ID（シングルテナントアプリ・ゲスト接続で必要な場合）",hint)):
@@ -1541,6 +1557,9 @@ def launch():
         with tempfile.TemporaryDirectory() as tmp:
             app = Console(root,Path(tmp))
             try:
+                if app.api is not None or app.resources.get_children() or (Path(tmp) / "demo").exists():
+                    raise RuntimeError("未接続で起動できません")
+                app.connect_demo()
                 if len(app.resources.get_children()) != 1033:
                     raise RuntimeError("デモ台帳を読み込めません")
                 if cli_json('["本番"]'.encode("cp932")) != ["本番"]:
